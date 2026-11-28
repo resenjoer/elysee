@@ -1,0 +1,25 @@
+# 依赖与产物：一律不入库
+node_modules/
+*.log
+
+# 运行产物（每次跑都会重建）
+_out/
+*.elys
+*.elys.idx
+*.elb
+*.elyspack.gz
+artifacts/
+packs/
+.subagents/
+
+# 本机/凭据
+.env
+.credentials*
+*.key
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 临时
+_snapshot.txt
+*.tmp

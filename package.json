@@ -1,0 +1,16 @@
+{
+  "name": "elysee",
+  "version": "0.2.0",
+  "description": "Elysee — 以账本为中心的 agent harness；账本语言为 ELYS",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node test-all.mjs",
+    "lint:portable": "node portability-lint.mjs",
+    "ui": "node web.mjs",
+    "viewer": "node make-prompt-viewer.mjs"
+  },
+  "dependencies": {},
+  "license": "MIT"
+}

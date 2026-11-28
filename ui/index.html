@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ELYS</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- 顶栏 -->
+  <header class="topbar">
+    <div class="brand">ELYS</div>
+    <div class="stats" id="stats">载入中…</div>
+    <div class="search">
+      <input id="q" type="search" placeholder="检索记忆（回车）" autocomplete="off">
+    </div>
+  </header>
+
+  <!-- 主区：左回合列表 / 右详情 -->
+  <main class="split">
+    <aside class="list" id="turns">
+      <div class="list-empty">载入回合…</div>
+    </aside>
+
+    <section class="detail" id="detail">
+      <div class="detail-empty">
+        <h1>还没有选中回合</h1>
+        <p>左侧点一个回合看详情；上方搜索框可以试召回。</p>
+      </div>
+    </section>
+  </main>
+
+  <!-- 输入区 -->
+  <form class="composer" id="composer">
+    <textarea id="say" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+    <button id="send" type="submit">发送</button>
+    <span class="cstatus" id="cstatus"></span>
+  </form>
+
+  <!-- 底栏 -->
+  <footer class="bottom">
+    <span id="file">—</span>
+    <span class="grow"></span>
+    <a href="/api/export?format=jsonl" download>导出 jsonl</a>
+    <a href="/api/export?format=ft" download>导出微调样本</a>
+  </footer>
+
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
