@@ -19,7 +19,7 @@ import { ElysStore } from './store.mjs'
 import { Loop } from './loop.mjs'
 import { OpenAICompatAdapter } from './adapter.mjs'
 import { makeShellTool } from './shell.mjs'
-import { structureOf } from './behavior.mjs'
+import { structureOf, evaluate } from './behavior.mjs'
 
 /* ---------- 工具（每个用例一套独立沙箱） ---------- */
 function makeTools(workspace) {
@@ -182,6 +182,7 @@ const args = process.argv.slice(2)
 const limit = Number((args[args.indexOf('--limit') + 1] || 0)) || 0
 const only = args.includes('--only') ? args[args.indexOf('--only') + 1] : null
 const promptOn = args.includes('--prompt') ? args[args.indexOf('--prompt') + 1] !== 'off' : true
+const skipSection = args.includes('--skip-section') ? args[args.indexOf('--skip-section') + 1] : null
 const asJson = args.includes('--json')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'elysee-eval-'))
@@ -203,7 +204,10 @@ for (const c of cases) {
   const loop = new Loop({
     store: st, model: adapter, tools: makeTools(dir),
     artifactDir: path.join(dir, 'artifacts'),
-    budget: { tokens: 32000, maxSteps: 8, maxToolCalls: 12, recall: true, prompt: promptOn, reminders: true },
+    budget: {
+      tokens: 32000, maxSteps: 8, maxToolCalls: 12, recall: true, reminders: true,
+      prompt: promptOn ? (skipSection ? { skip: [skipSection] } : true) : false,
+    },
   })
 
   let answer = '', error = null
@@ -225,6 +229,7 @@ for (const c of cases) {
   }
 
   const verdict = error ? { pass: false, why: error } : c.check({ answer, records, files })
+  const beh = evaluate({ answer, records })
   results.push({
     id: c.id,
     pass: verdict.pass,
@@ -234,6 +239,9 @@ for (const c of cases) {
     prompt: g('prompt'),
     cacheHit: g('cacheHit'),
     ms: Date.now() - t0,
+    behPass: beh.pass,
+    behTotal: beh.total,
+    behFailed: beh.results.filter((r) => !r.pass).map((r) => r.name),
   })
   st.close()
   process.stdout.write(`  ${verdict.pass ? '✅' : '❌'} ${c.id}\n`)

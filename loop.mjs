@@ -74,6 +74,7 @@ export class Loop {
   #lastRules = []
   #promptOn = true
   #promptCompact = false
+  #promptOpt = null
   #remindersOn = true
   #currentStep = 0
   #warnedBudget = false
@@ -110,6 +111,7 @@ export class Loop {
     this.#recallOn = budget?.recall !== false      // 默认开
     this.#recallBudget = budget?.recallBudget ?? 800
     this.#promptOn = budget?.prompt !== false
+    this.#promptOpt = budget?.prompt && typeof budget.prompt === 'object' ? budget.prompt : null
     this.#promptCompact = budget?.promptCompact === true
     this.#remindersOn = budget?.reminders !== false
     this.#pinsInPrefix = budget?.pinsInPrefix !== false
@@ -193,7 +195,8 @@ export class Loop {
     const rules = listRules(recs)
     // 前缀稳定性优先：稳定的放前面，易变的放后面
     // prompt → rules → profile → pin → recall → recent
-    const promptBlock = this.#promptOn ? renderPrompt({ compact: this.#promptCompact }) : ''
+    const promptOpts = typeof this.#promptOpt === 'object' && this.#promptOpt ? { ...this.#promptOpt, compact: this.#promptCompact } : { compact: this.#promptCompact }
+    const promptBlock = this.#promptOn ? renderPrompt(promptOpts) : ''
     let pinBlock = ''
     if (this.#pinsInPrefix && this.#pins.length) {
       const pinned = recs.filter((r) => this.#pins.includes(r.seq)).sort((a, b) => a.seq - b.seq)
@@ -317,6 +320,9 @@ export class Loop {
       const calls = out?.toolCalls || []
       if (!calls.length) break
 
+      // 先把调用写成 call 记录（保持模型给出的顺序），再整批执行
+      // readonly 可并发；含 write/destructive 退回串行
+      const batch = []
       for (const c of calls) {
         if (signal?.aborted) { stopReason = 'aborted'; break }
         // 熔断：同一个"工具+参数"重复调用，说明模型陷进死循环（实测发生过 7 次重试）
@@ -339,24 +345,25 @@ export class Loop {
         const rec = toolCallToRecord({ name: c.name, arguments: c.arguments || {} }, { id: callId, in: turnId })
         written.push(this.#store.append(rec, { validate: true }))
         toolCalls++
-        written.push(await this.#runTool(callId, c.name, c.arguments || {}, signal))
-        // 事件附言：紧跟在结果之后（CC 式），并落账本
-        {
-          const last = this.#store.tail(1)[0]
-          if (last && last.cls === 'ret') {
-            const info = classifyResult({
-              tool: c.name,
-              status: last.status,
-              error: last.val,
-              code: last.code,
-              result: last.val,
-              artifactRef: last.ref,
-            })
-            const ann = this.#annotateEvent(turnId, info)
-            if (ann) written.push(ann)
-          }
-        }
+        batch.push({ id: callId, name: c.name, arguments: c.arguments || {} })
         if (toolCalls >= this.#budget.maxToolCalls) break
+      }
+
+      if (batch.length) {
+        const segStart = this.#store.lastSeq + 1
+        const outcomes = await this._runBatch(batch, signal)
+        for (const o of outcomes) written.push(o)
+        // 事件附言：为这一批里的每个结果补一条（紧跟其后）
+        const fresh = this.#store.readAll().filter((r) => r.seq >= segStart && r.cls === 'ret')
+        for (const ret of fresh) {
+          const callName = batch.find((b) => b.id === ret.of)?.name
+          const info = classifyResult({
+            tool: callName, status: ret.status, error: ret.val, code: ret.code,
+            result: ret.val, artifactRef: ret.ref,
+          })
+          const ann = this.#annotateEvent(turnId, info)
+          if (ann) written.push(ann)
+        }
       }
       if (stopReason !== 'completed') break
     }
@@ -417,52 +424,70 @@ export class Loop {
   }
   /* ---------- 执行一次工具 ---------- */
 
-  async #runTool(callId, name, args, signal) {
-    const tool = this.#tools[name]
-    if (!tool) {
-      return this.#store.append({
-        cls: 'ret', of: callId, status: 'err', val: `unknown tool: ${name}`,
-        ev: this.#evId('schema'),
-      }, { validate: true })
+
+  /**
+   * 跑一批工具调用：
+   *   全 readonly → 并发执行，按原顺序落账
+   *   含 write/destructive → 串行（写操作可能互相依赖）
+   */
+  async _runBatch(callList, signal) {
+    const effectsOf = (c) => (this.#tools[c.name]?.effects || (this.#policy.allowUndeclared ? 'readonly' : 'write'))
+    const allReadonly = callList.every((c) => effectsOf(c) === 'readonly')
+
+    const exec = (c) => this._execTool(c.id, c.name, c.arguments || {}, signal)
+
+    if (allReadonly && callList.length > 1) {
+      const results = await Promise.all(callList.map(exec))
+      return results.map((r) => this._recordTool(r))
     }
+    const out = []
+    for (const c of callList) out.push(this._recordTool(await exec(c)))
+    return out
+  }
 
-    // 效果闸门。缺声明按 fail-closed 处理（视同 write）
+  /**
+   * 执行一次工具，返回结构化结果（**不写账本**）。
+   * 写账由 _recordTool 负责——这样并发执行后仍能按顺序落盘。
+   */
+  async _execTool(callId, name, args, signal) {
+    const tool = this.#tools[name]
+    if (!tool) return { callId, name, kind: 'ret', status: 'err', val: `unknown tool: ${name}`, code: 'UNKNOWN_TOOL', evKind: 'schema' }
+
     const effects = tool.effects || (this.#policy.allowUndeclared ? 'readonly' : 'write')
+    let approvedByHuman = false
 
-    // 破坏性命令：完全权限不问；否则按 destructiveMode 处理（ask=|人批|allow|block）
     if (effects === 'destructive' && !this.#fullAccess && this.#destructiveMode !== 'allow') {
       let approved = false
       if (this.#destructiveMode === 'ask' && this.#approve) {
         approved = await this.#approve({ tool: name, args, callId })
       }
       if (!approved) {
-        this.#store.append({
-          cls: 'ev', id: 'ev-approval-' + callId, kind: 'human', src: 'approval',
-          detail: `destructive ${approved ? 'approved' : 'denied'}: ${name}`,
-        }, { validate: true })
-        return this.#store.append({
-          cls: 'ret', of: callId, status: 'err',
+        return {
+          callId, name, kind: 'ret', status: 'err', code: 'BLOCKED',
           val: `blocked: ${name} is destructive (needs approval; destructiveMode=${this.#destructiveMode})`,
-        }, { validate: true })
+          preEvents: [{
+            cls: 'ev', id: 'ev-approval-' + callId, kind: 'human', src: 'approval',
+            detail: `destructive denied: ${name}`,
+          }],
+        }
       }
-      // 批准了，留痕后继续
-      this.#store.append({
-        cls: 'ev', id: 'ev-approved-' + callId, kind: 'human', src: 'approval',
-        detail: `destructive approved: ${name}`,
-      }, { validate: true })
+      // 批准了：留痕
+      approvedByHuman = true
+    }
+
+    if (effects === 'write' && !this.#policy.allowWrite) {
+      return { callId, name, kind: 'ret', status: 'err', code: 'BLOCKED', val: `blocked: ${name} is a write operation (policy.allowWrite=false)` }
+    }
+
+    const preEvents = []
+    if (approvedByHuman) {
+      preEvents.push({ cls: 'ev', id: 'ev-approved-' + callId, kind: 'human', src: 'approval', detail: `destructive approved: ${name}` })
+    }
+    if (effects === 'destructive' && (this.#fullAccess || this.#destructiveMode === 'allow')) {
+      preEvents.push({ cls: 'ev', id: 'ev-approved-' + callId, kind: 'human', src: 'approval', detail: `destructive allowed by policy: ${name}` })
     }
     if (effects === 'write') {
-      if (!this.#policy.allowWrite) {
-        return this.#store.append({
-          cls: 'ret', of: callId, status: 'err',
-          val: `blocked: ${name} is a write operation (policy.allowWrite=false)`,
-        }, { validate: true })
-      }
-      // 放行但要留痕
-      this.#store.append({
-        cls: 'ev', id: 'ev-write-' + callId, kind: 'human', src: 'policy',
-        detail: `write-effect allowed: ${name}`,
-      }, { validate: true })
+      preEvents.push({ cls: 'ev', id: 'ev-write-' + callId, kind: 'human', src: 'policy', detail: `write-effect allowed: ${name}` })
     }
 
     const timeoutMs = tool.timeoutMs ?? 30000
@@ -470,47 +495,58 @@ export class Loop {
     try {
       const result = await Promise.race([
         Promise.resolve(tool.run(args, { signal })),
-        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), timeoutMs) }),
+        new Promise((_, rej) => {
+          timer = setTimeout(() => { const e = new Error('timeout ' + timeoutMs + 'ms'); e.code = 'TIMEOUT'; rej(e) }, timeoutMs)
+        }),
       ])
       clearTimeout(timer)
-
-      // 对象结果一律外置（D3）：避免 JSON 被双重转义，也避免小对象反复撑上下文
-      const isObj = result !== null && typeof result === 'object'
-      const text = typeof result === 'string' ? result : stableStringify(result)
-      // 只有"真放不下"才外置。1.7KB 的清单塞进上下文完全没问题——
-      // 之前"对象一律外置"，模型看不到内容，同一个调用重复了 7 次（2026-11-21 实测事故）
-      const inlineLimit = Math.min(this.#budgetTokens * 0.25 * 3, 12000)   // ≈4000 tokens 的字符量
-      if (text.length > inlineLimit) {
-        const artId = 'a' + (this.#store.lastSeq + 1)
-        const file = path.join(this.#artifactDir, artId + '.json')
-        fs.writeFileSync(file, text, 'utf8')
-        this.#store.append({
-          cls: 'art', id: artId, mime: 'application/json',
-          bytes: Buffer.byteLength(text, 'utf8'), path: relativize(path.dirname(this.#store.file), file),
-          shape: isObj ? shapeOf(result) : 'text',
-        }, { validate: true })
-        // 摘要 = 形状清单 + 取样 + 指针提示（结构可见，内容外置）
-        const summary = isObj
-          ? `${shapeOf(result)}  ${sampleOf(result)}  取值: read_artifact ${artId}#/…`
-          : text.slice(0, 200)
-        return this.#store.append({
-          cls: 'ret', of: callId, status: 'ok',
-          val: summary, ref: artId,
-        }, { validate: true })
-      }
-      return this.#store.append({
-        cls: 'ret', of: callId, status: 'ok', val: text,
-      }, { validate: true })
+      return { callId, name, kind: 'ret', status: 'ok', result, preEvents }
     } catch (e) {
       clearTimeout(timer)
       const aborted = signal?.aborted || e.message === 'aborted'
-      return this.#store.append({
-        cls: 'ret', of: callId, status: aborted ? 'interrupted' : 'err',
+      return {
+        callId, name, kind: 'ret',
+        status: aborted ? 'interrupted' : 'err',
         val: aborted ? 'aborted' : String(e.message || e),
         code: aborted ? 'ABORTED' : (e.code || 'ERROR'),
-        ev: this.#evId(aborted ? 'limit' : 'schema'),
+        evKind: aborted ? 'limit' : 'schema',
+        preEvents,
+      }
+    }
+  }
+
+  /** 把执行结果写进账本（串行调用，保证 seq 单调） */
+  _recordTool(r) {
+    for (const ev of r.preEvents || []) this.#store.append(ev, { validate: true })
+
+    if (r.status !== 'ok') {
+      return this.#store.append({
+        cls: 'ret', of: r.callId, status: r.status, val: r.val, code: r.code,
+        ev: r.evKind ? this.#evId(r.evKind) : undefined,
       }, { validate: true })
     }
+
+    const result = r.result
+    const isObj = result !== null && typeof result === 'object'
+    const text = typeof result === 'string' ? result : stableStringify(result)
+    const inlineLimit = Math.min(this.#budgetTokens * 0.25 * 3, 12000)
+
+    if (text.length > inlineLimit) {
+      const artId = 'a' + (this.#store.lastSeq + 1)
+      const file = path.join(this.#artifactDir, artId + '.json')
+      fs.writeFileSync(file, text, 'utf8')
+      this.#store.append({
+        cls: 'art', id: artId, mime: 'application/json',
+        bytes: Buffer.byteLength(text, 'utf8'), path: relativize(path.dirname(this.#store.file), file),
+        shape: isObj ? shapeOf(result) : 'text',
+      }, { validate: true })
+      const summary = isObj
+        ? `${shapeOf(result)}  ${sampleOf(result)}  取值: read_artifact ${artId}#/…`
+        : text.slice(0, 200)
+      return this.#store.append({ cls: 'ret', of: r.callId, status: 'ok', val: summary, ref: artId }, { validate: true })
+    }
+
+    return this.#store.append({ cls: 'ret', of: r.callId, status: 'ok', val: text }, { validate: true })
   }
 
   #evId(kind) {
