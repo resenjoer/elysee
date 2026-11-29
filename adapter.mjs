@@ -64,6 +64,16 @@ export class OpenAICompatAdapter {
    * @param {{messages:object[], tools?:object[], signal?:AbortSignal}} req
    * @returns {Promise<{text:string|null, toolCalls:object[], usage:object, latencyMs:number, raw:object}>}
    */
+
+  /** 列出账号可用的模型（/models） */
+  async listModels() {
+    const res = await this.#fetch(`${this.#baseUrl}/models`, {
+      headers: { authorization: `Bearer ${this.#key}` },
+      signal: AbortSignal.timeout(this.#timeoutMs),
+    })
+    const j = JSON.parse(await res.text())
+    return (j.data || []).map((x) => x.id)
+  }
   async complete({ messages, tools = [], signal, maxTokens, retries } = {}) {
     const limit = Number(maxTokens ?? this.#maxTokens ?? 4096)
     const body = {

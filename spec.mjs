@@ -15,7 +15,7 @@ export const CLASSIFIERS = {
   note: { ver: 1, code: 1, required: ['val'],             optional: ['id','seq','in','of','ev','lang','again','role','about','about.*','from.*'], intFields: ['seq','again'], nothere: ['in','of','ev','about'] },
   tool: { ver: 1, code: 2, required: ['id','name','effects'], optional: ['seq','desc','args'], intFields: ['seq'], nothere: [] },
   call: { ver: 1, code: 3, required: ['id','tool'],       optional: ['seq','in','of','arg.*','args','depth','again'], intFields: ['seq','depth','again'], nothere: ['in','of'] },
-  ret:  { ver: 1, code: 4, required: ['of','val'],        optional: ['id','seq','ev','ref','status','bytes','revises'], intFields: ['seq','bytes'], nothere: ['of','ev','ref'] },
+  ret:  { ver: 1, code: 4, required: ['of','val'],        optional: ['id','seq','ev','ref','status','bytes','revises','code'], intFields: ['seq','bytes'], nothere: ['of','ev','ref'] },
   art:  { ver: 1, code: 5, required: ['id','mime','bytes'], optional: ['seq','path','sha256','shape'], intFields: ['seq','bytes'], nothere: [] },
   ev:   { ver: 1, code: 6, required: ['id','kind'],       optional: ['seq','src','detail'], intFields: ['seq'], nothere: [] },
   ent:  { ver: 1, code: 7, required: ['id'],              optional: ['seq','kind','name','alias.*'], intFields: ['seq'], nothere: [] },

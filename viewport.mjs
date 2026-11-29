@@ -70,7 +70,7 @@ export function projectCumulative(records, { turnId } = {}) {
  * @param {number[]} [o.pins] 被钉住的 seq（书架）
  */
 export function projectViewport(records, {
-  turnId, budgetTokens = 32000, window = 4000, pins = [], ensureTurn = true, blocks = [],
+  turnId, budgetTokens = 32000, window = 4000, pins = [], ensureTurn = true, blocks = [], tail = '',
 }) {
   // 本轮记录必须完整可见（否则模型看不到自己刚说的话和工具结果）
   const inTurn = ensureTurn && turnId
@@ -104,7 +104,8 @@ export function projectViewport(records, {
   const chosen = closed.sort((a, b) => a.seq - b.seq)
 
   const lines = chosen.map(recordToText)
-  const content = head ? head + '\n\n【近期上下文】\n' + lines.join('\n') : lines.join('\n')
+  const body = head ? head + '\n\n【近期上下文】\n' + lines.join('\n') : lines.join('\n')
+  const content = tail ? body + '\n\n' + tail : body
   const messages = [{ role: 'system', content }]
   const tokens = estimateTokens(content)
   return {

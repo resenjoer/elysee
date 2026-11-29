@@ -86,8 +86,16 @@ export function annotationFor(event, data = {}) {
 }
 
 /** 从一次工具执行的结果推断事件（供 loop 调用） */
-export function classifyResult({ tool, status, error, result, artifactRef, truncated, bytes }) {
+export function classifyResult({ tool, status, error, code, result, artifactRef, truncated, bytes }) {
   if (status === 'err') {
+    // 优先看错误码（稳定）；没有码才退回正则（脆弱，改文案就失效）
+    switch (code) {
+      case 'TIMEOUT': return { event: EVENTS.TIMEOUT, data: { tool } }
+      case 'UNKNOWN_TOOL': return { event: EVENTS.UNKNOWN_TOOL, data: { tool } }
+      case 'BLOCKED': return { event: EVENTS.BLOCKED, data: { tool, reason: String(error || '').slice(0, 80) } }
+      case 'ENOENT': return { event: EVENTS.NOT_FOUND, data: { tool, what: String(error || '').slice(0, 60) } }
+      default: break
+    }
     const msg = String(error || '')
     if (/timeout|超时/i.test(msg)) return { event: EVENTS.TIMEOUT, data: { tool } }
     if (/unknown tool|没有这个工具/i.test(msg)) return { event: EVENTS.UNKNOWN_TOOL, data: { tool } }

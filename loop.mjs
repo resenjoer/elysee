@@ -76,6 +76,10 @@ export class Loop {
   #promptCompact = false
   #remindersOn = true
   #currentStep = 0
+  #warnedBudget = false
+  #pinsInPrefix = true
+  #usage = null
+  #modelMs = 0
   #dedupeLimit = 3
   #approve = null
   #fullAccess = false
@@ -108,6 +112,7 @@ export class Loop {
     this.#promptOn = budget?.prompt !== false
     this.#promptCompact = budget?.promptCompact === true
     this.#remindersOn = budget?.reminders !== false
+    this.#pinsInPrefix = budget?.pinsInPrefix !== false
     fs.mkdirSync(this.#artifactDir, { recursive: true })
     this.#installArtifactReader()
     this.#dedupeLimit = budget?.dedupeLimit ?? 3   // 同一调用重复 N 次即熔断
@@ -184,10 +189,17 @@ export class Loop {
   buildMessages(turnId, query = '') {
     const recs = this.#store.readAll()
     // 顺序：人写层（规则）→ 自动语义层（召回）→ pin → 近期窗口
+    let recallTail = ''
     const rules = listRules(recs)
-    // 顺序：内核提示词 → 用户规则 → 画像 → 召回 → 近期上下文
+    // 前缀稳定性优先：稳定的放前面，易变的放后面
+    // prompt → rules → profile → pin → recall → recent
     const promptBlock = this.#promptOn ? renderPrompt({ compact: this.#promptCompact }) : ''
-    const blocks = [promptBlock, renderRulesBlock(rules), renderProfileBlock(recs)].filter(Boolean)
+    let pinBlock = ''
+    if (this.#pinsInPrefix && this.#pins.length) {
+      const pinned = recs.filter((r) => this.#pins.includes(r.seq)).sort((a, b) => a.seq - b.seq)
+      if (pinned.length) pinBlock = '【工作目标】\n' + pinned.map(recordToText).join('\n')
+    }
+    const blocks = [promptBlock, renderRulesBlock(rules), renderProfileBlock(recs), pinBlock].filter(Boolean)
     this.#lastRules = rules
     if (this.#recallOn && query) {
       // 索引按 version 缓存（version = 末尾 seq）
@@ -196,10 +208,10 @@ export class Loop {
         this.#recallIndex = buildIndex(recs, { file: this.#store.file })
       }
       const items = recall(query, { index: this.#recallIndex, budgetTokens: this.#recallBudget })
-      blocks.push(renderRecallBlock(items))
+      recallTail = renderRecallBlock(items)
       this.#lastRecall = items
     }
-    const proj = projectViewport(recs, { turnId, window: this.#window, budgetTokens: this.#budgetTokens, pins: this.#pins, blocks })
+    const proj = projectViewport(recs, { turnId, window: this.#window, budgetTokens: this.#budgetTokens, pins: this.#pinsInPrefix ? [] : this.#pins, blocks, tail: recallTail })
     this.#lastProjection = {
       records: proj.windowSize,
       pinned: proj.pinnedCount ?? this.#pins.length,
@@ -244,6 +256,9 @@ export class Loop {
       }
     }
 
+    this.#usage = { prompt: 0, completion: 0, cacheHit: 0, cacheMiss: 0 }
+    this.#modelMs = 0
+
     let steps = 0
     let toolCalls = 0
     let stopReason = 'completed'
@@ -252,6 +267,12 @@ export class Loop {
       if (signal?.aborted) { stopReason = 'aborted'; break }
       if (steps >= this.#budget.maxSteps) { stopReason = 'max_steps'; break }
       if (toolCalls >= this.#budget.maxToolCalls) { stopReason = 'max_tool_calls'; break }
+      // 预算将尽：在最后一次模型调用之前提醒（而不是等循环退出后才写）
+      if (steps === this.#budget.maxSteps - 1 && !this.#warnedBudget) {
+        this.#warnedBudget = true
+        const ann = this.#annotateSession(turnId, SESSION_EVENTS.BUDGET_EXHAUSTED, { reason: 'approaching max_steps' })
+        if (ann) written.push(ann)
+      }
       steps++
       this.#currentStep = steps
 
@@ -276,6 +297,16 @@ export class Loop {
         stopReason = 'model_error'
         break
       }
+
+      // 用量累加（含提示词缓存命中，用于看 KV cache 效果）
+      if (out?.usage) {
+        const u = out.usage
+        this.#usage.prompt += Number(u.prompt_tokens || 0)
+        this.#usage.completion += Number(u.completion_tokens || 0)
+        this.#usage.cacheHit += Number(u.prompt_cache_hit_tokens || 0)
+        this.#usage.cacheMiss += Number(u.prompt_cache_miss_tokens || 0)
+      }
+      this.#modelMs += Number(out?.latencyMs || 0)
 
       if (out?.text) {
         written.push(this.#store.append({
@@ -317,6 +348,7 @@ export class Loop {
               tool: c.name,
               status: last.status,
               error: last.val,
+              code: last.code,
               result: last.val,
               artifactRef: last.ref,
             })
@@ -343,7 +375,10 @@ export class Loop {
 
     written.push(this.#store.append({
       cls: 'ev', id: 'turn-end-' + turnId, kind: 'limit', src: 'loop',
-      detail: `stop=${stopReason} steps=${steps} tools=${toolCalls}`,
+      detail: `stop=${stopReason} steps=${steps} tools=${toolCalls}` +
+        ` prompt=${this.#usage.prompt} completion=${this.#usage.completion}` +
+        ` cacheHit=${this.#usage.cacheHit} cacheMiss=${this.#usage.cacheMiss}` +
+        ` modelMs=${this.#modelMs}`,
     }, { validate: true }))
 
     this.#store.sync()  // 回合结束落盘（崩溃只可能丢当前回合的尾部）
@@ -472,6 +507,7 @@ export class Loop {
       return this.#store.append({
         cls: 'ret', of: callId, status: aborted ? 'interrupted' : 'err',
         val: aborted ? 'aborted' : String(e.message || e),
+        code: aborted ? 'ABORTED' : (e.code || 'ERROR'),
         ev: this.#evId(aborted ? 'limit' : 'schema'),
       }, { validate: true })
     }
