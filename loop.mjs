@@ -431,17 +431,26 @@ export class Loop {
    *   含 write/destructive → 串行（写操作可能互相依赖）
    */
   async _runBatch(callList, signal) {
-    const effectsOf = (c) => (this.#tools[c.name]?.effects || (this.#policy.allowUndeclared ? 'readonly' : 'write'))
-    const allReadonly = callList.every((c) => effectsOf(c) === 'readonly')
-
-    const exec = (c) => this._execTool(c.id, c.name, c.arguments || {}, signal)
-
-    if (allReadonly && callList.length > 1) {
-      const results = await Promise.all(callList.map(exec))
-      return results.map((r) => this._recordTool(r))
+    const tool = (c) => this.#tools[c.name]
+    // 可并发：只读，或工具显式声明 concurrencySafe（如子代理）
+    const canParallel = (c) => {
+      const t = tool(c)
+      if (!t) return false
+      return (t.effects || (this.#policy.allowUndeclared ? 'readonly' : 'write')) === 'readonly' || t.concurrencySafe === true
     }
+
+    if (callList.length > 1 && callList.every(canParallel)) {
+      // 完成即提交：谁先跑完谁先落账，不互相等待（放弃"按调用顺序"换不阻塞）
+      const out = []
+      await Promise.all(callList.map(async (c) => {
+        const r = await this._execTool(c.id, c.name, c.arguments || {}, signal)
+        out.push(this._recordTool(r))
+      }))
+      return out
+    }
+
     const out = []
-    for (const c of callList) out.push(this._recordTool(await exec(c)))
+    for (const c of callList) out.push(this._recordTool(await this._execTool(c.id, c.name, c.arguments || {}, signal)))
     return out
   }
 

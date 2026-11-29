@@ -18,7 +18,7 @@ const run = (script) => {
 console.log('=== ELYS 测试套件 ===\n')
 let totalPass = 0, totalFail = 0, badFiles = 0
 
-for (const s of ['test-line.mjs', 'test-store.mjs', 'test-parse.mjs', 'test-adapt.mjs', 'test-loop.mjs', 'test-cli.mjs', 'test-effects.mjs', 'test-binary.mjs', 'test-consolidate.mjs', 'test-archive.mjs', 'test-recall.mjs', 'test-rules.mjs', 'test-pointer.mjs', 'test-shell.mjs', 'test-sandbox.mjs', 'test-profile-export.mjs', 'test-portable.mjs', 'test-subagent.mjs', 'test-extensions.mjs', 'test-prompt-behavior.mjs', 'test-reminders.mjs', 'test-parallel.mjs']) {
+for (const s of ['test-line.mjs', 'test-store.mjs', 'test-parse.mjs', 'test-adapt.mjs', 'test-loop.mjs', 'test-cli.mjs', 'test-effects.mjs', 'test-binary.mjs', 'test-consolidate.mjs', 'test-archive.mjs', 'test-recall.mjs', 'test-rules.mjs', 'test-pointer.mjs', 'test-shell.mjs', 'test-sandbox.mjs', 'test-profile-export.mjs', 'test-portable.mjs', 'test-subagent.mjs', 'test-extensions.mjs', 'test-prompt-behavior.mjs', 'test-reminders.mjs', 'test-parallel.mjs', 'test-subagent-parallel.mjs']) {
   const r = run(s)
   totalPass += r.pass
   totalFail += r.fail

@@ -88,7 +88,8 @@ export async function runSubagent({ task, model, tools, dir, budget = {}, depth 
  */
 export function makeSubagentTool({ model, tools, workspace, budget = {}, maxDepth = 1 }) {
   return {
-    effects: 'write',   // 会写子账本
+    effects: 'write',      // 会写子账本
+    concurrencySafe: true,  // 但多个子代理之间互不影响，可并发
     description: '把一个独立的小任务交给子代理（它有独立账本，不污染主线）。适合长耗时或可拆分的工作。',
     timeoutMs: budget.timeoutMs ?? 300000,   // 默认 5 分钟
     parameters: {
@@ -101,7 +102,7 @@ export function makeSubagentTool({ model, tools, workspace, budget = {}, maxDept
     },
     run: async ({ task, maxSteps }) => {
       // 子代理工具表：剔除自己，防递归
-      const childTools = Object.fromEntries(Object.entries(tools).filter(([k]) => k !== SUBAGENT_TOOL))
+      const childTools = Object.fromEntries(Object.entries(tools).filter(([k]) => k !== SUBAGENT_TOOL).map(([k, t]) => [k, readonlyView(t)]))
       const r = await runSubagent({
         task, model, tools: childTools,
         dir: path.join(workspace, '.subagents'),
@@ -122,4 +123,23 @@ export function makeSubagentTool({ model, tools, workspace, budget = {}, maxDept
   }
 }
 
-export default { runSubagent, makeSubagentTool, SUBAGENT_TOOL }
+/**
+ * 把父工作区的写工具降级为只读视图：
+ * 子代理可以"看"父工作区，但不能改（用户指导 2026-11-30）。
+ */
+export function readonlyView(tool) {
+  const effects = tool.effects || 'readonly'
+  if (effects !== 'write' && effects !== 'destructive') return tool
+  return {
+    ...tool,
+    effects: 'readonly',
+    description: (tool.description || '') + '（子代理只读）',
+    run: async () => {
+      const e = new Error('子代理只能读取父工作区，不能写入')
+      e.code = 'BLOCKED'
+      throw e
+    },
+  }
+}
+
+export default { runSubagent, makeSubagentTool, readonlyView, SUBAGENT_TOOL }
