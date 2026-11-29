@@ -36,14 +36,24 @@ export function noLabeledEnding(answer) {
 }
 
 /** 断言 3：长回答必须结构化（>300 字要有列表或表格） */
+/** 结构化的四种可接受形式（模型选哪种都行） */
+export function structureOf(s) {
+  return {
+    list: /(^|\n)\s*([-*·]|\d+[.)、])\s+/.test(s),
+    table: /\|.+\|/.test(s),
+    boldHeading: /(^|\n)\s*\*\*[^*\n]{2,40}\*\*\s*(\n|$)/.test(s),
+    ordinal: /(^|\n)\s*(一|二|三|四|五|六|七|八|九|十)[、.．]/.test(s),
+  }
+}
+
 export function structuredIfLong(answer, { threshold = 300 } = {}) {
   const s = String(answer || '')
   if (s.length <= threshold) return { pass: true, why: '' }
-  const hasList = /(^|\n)\s*([-*·]|\d+[.)、])\s+/.test(s)
-  const hasTable = /\|.+\|/.test(s)
-  return hasList || hasTable
+  const st = structureOf(s)
+  const ok = st.list || st.table || st.boldHeading || st.ordinal
+  return ok
     ? { pass: true }
-    : { pass: false, why: `${s.length} 字的回答没有任何分点或表格` }
+    : { pass: false, why: `${s.length} 字，但没有分点/表格/加粗小标题/序数` }
 }
 
 const EVIDENCE_RE = /\b(sem-\d+|seq=\d+|seq \d+|\d+#[\w./-]+|[\w-]+\.mjs:\d+)/

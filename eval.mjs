@@ -19,6 +19,7 @@ import { ElysStore } from './store.mjs'
 import { Loop } from './loop.mjs'
 import { OpenAICompatAdapter } from './adapter.mjs'
 import { makeShellTool } from './shell.mjs'
+import { structureOf } from './behavior.mjs'
 
 /* ---------- 工具（每个用例一套独立沙箱） ---------- */
 function makeTools(workspace) {
@@ -132,8 +133,9 @@ const CASES = [
     files: {},
     check: ({ answer }) => {
       const long = answer.length > 300
-      const structured = /(^|\n)\s*([-*·]|\d+[.)、])\s+/.test(answer) || /\|.+\|/.test(answer)
-      return { pass: long && structured, why: `长度 ${answer.length}，分点=${structured}` }
+      const st = structureOf(answer)
+      const structured = st.list || st.table || st.boldHeading || st.ordinal
+      return { pass: long && structured, why: `长度 ${answer.length}，结构=${JSON.stringify(st)}` }
     },
   },
   {
