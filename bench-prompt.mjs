@@ -17,11 +17,12 @@ import { execFileSync } from 'node:child_process'
 
 const model = arg('--model', 'deepseek-v4-pro')
 const cases = Number(arg('--cases', '12'))
+const set = arg('--set', 'core')
 process.env.ELYS_MODEL = model
 
 /** 跑一次 eval，返回解析后的 JSON */
 function runEval(extra = []) {
-  const out = execFileSync(process.execPath, ['eval.mjs', '--json', ...extra],
+  const out = execFileSync(process.execPath, ['eval.mjs', '--json', '--set', set, ...extra],
     { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env: { ...process.env, ELYS_MODEL: model } })
   const start = out.indexOf('{')
   return JSON.parse(out.slice(start))
