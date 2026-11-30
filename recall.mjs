@@ -13,7 +13,7 @@ import { estimateTokens } from './viewport.mjs'
 const DEFAULT_BUDGET = 800      // tokens
 const DEFAULT_MAX = 10
 const REL_DEPTH = 2
-const RECENT_SEMS = 5
+const RECENT_SEMS = 3
 
 /* ---------- 索引 ---------- */
 
@@ -121,7 +121,7 @@ function lineText(query, index) {
 
 /* ---------- 合并打分 ---------- */
 
-const WHY_WEIGHT = { E: 3, R: 2, T: 1.5, X: 1 }
+const WHY_WEIGHT = { E: 3, R: 2, T: 0.5, X: 1 }
 
 export function recall(query, { index, budgetTokens = DEFAULT_BUDGET, maxItems = DEFAULT_MAX } = {}) {
   if (!index || !query) return []
