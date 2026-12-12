@@ -1,14 +1,19 @@
-// run-consolidate.mjs —— 用真 API 跑一次巩固，看产出质量
+// run-consolidate.mjs —— 用真 API 跑一次巩固，看产出质量（默认 deepseek-flash）
 import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { ElysStore } from './store.mjs'
-import { OpenAICompatAdapter } from './adapter.mjs'
-import { consolidate } from './consolidate.mjs'
+import { consolidateCheap, makeCheapConsolidator, DEFAULT_CHEAP_MODEL } from './consolidate-cheap.mjs'
 import { renderRecord } from './render.mjs'
 
-const DIR = 'D:/ai content/ds/_out/elys-conso-real'
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const DIR = process.env.ELYS_CONSO_DIR
+  ? path.resolve(process.env.ELYS_CONSO_DIR)
+  : path.resolve(HERE, '..', '_out', 'elys-conso-real')
+const model = process.argv[2] || DEFAULT_CHEAP_MODEL
 fs.rmSync(DIR, { recursive: true, force: true })
 fs.mkdirSync(DIR, { recursive: true })
-const st = ElysStore.create(DIR + '/real.elys')
+const st = ElysStore.create(path.join(DIR, 'real.elys'))
 
 /* 造一段有信息量的真实感记录 */
 st.append({ cls: 'msg', id: 't1', role: 'user' })
@@ -28,10 +33,15 @@ st.append({ cls: 'call', id: 'c3', in: 't3', tool: 'gods_eye_situation', 'arg.ar
 st.append({ cls: 'ret', of: 'c3', status: 'ok', val: '27 earthquakes M2.5+, strongest M6.1 near Japan' })
 st.append({ cls: 'note', in: 't3', role: 'assistant', val: 'god-eye 走本地 4173 端口，需要 NO_PROXY 否则代理会截走 localhost 请求' })
 
-const adapter = new OpenAICompatAdapter()
-console.log('巩固中…（真实 API）\n')
-const r = await consolidate({ store: st, adapter })
-console.log('结果：', JSON.stringify({ ok: r.ok, from: r.from, to: r.to, pending: r.pending, entities: r.entities, relations: r.relations, tokens: r.usage?.total_tokens, ms: r.latencyMs }, null, 0))
+const consolidator = makeCheapConsolidator({ model })
+console.log(`巩固中…（真实 API，模型 ${model}）\n`)
+const r = await consolidateCheap({ store: st, consolidator })
+console.log('结果：', JSON.stringify({
+  engine: r.engine, model: r.model || '-', from: r.from, to: r.to, pending: r.pending,
+  entities: r.entities, relations: r.relations,
+  prompt: r.usage?.prompt_tokens, completion: r.usage?.completion_tokens, total: r.usage?.total_tokens,
+  ms: r.ms ?? r.latencyMs,
+}, null, 0))
 
 console.log('\n=== 巩固产出的记录 ===\n')
 const all = st.readAll()

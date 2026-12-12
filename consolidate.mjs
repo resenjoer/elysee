@@ -27,7 +27,11 @@ export function pendingRecords(records) {
   const consolidated = (seq) => done.some(([a, b]) => seq >= a && seq <= b)
   // 只巩固"事件类"，不巩固巩固产物本身
   const EVENT_CLS = new Set(['msg', 'note', 'call', 'ret', 'ev'])
-  return records.filter((r) => EVENT_CLS.has(r.cls) && !consolidated(r.seq) && r.src !== CONSOLIDATOR_SRC)
+  // 语义节点（sem-*）是巩固产物，即使 cls=note 也不能再被当作待巩固事件
+  const isSemantic = (r) => String(r.id || '').startsWith('sem-')
+  return records.filter((r) =>
+    EVENT_CLS.has(r.cls) && !consolidated(r.seq) && r.src !== CONSOLIDATOR_SRC && !isSemantic(r),
+  )
 }
 
 /* ---------- 调用模型归纳 ---------- */

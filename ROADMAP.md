@@ -419,3 +419,46 @@ DeepSeek        HTTP 401  ← 可达（但 DeepSeek 不提供 embeddings 端点�
 - `lost in the middle`：中段被稀释 → 印象点可以对抗它
 - 我们的 `recency 权重 0.5`：只是"新近"，不是"重要"
 - B0 的结论"身份/行为承重"：说明**显式声明**比隐含期待有效，印象点同理
+
+---
+
+## 十四、B5 结果（2026-12-12）
+
+### 实现
+
+| 文件 | 内容 |
+|---|---|
+| `consolidate-cheap.mjs` | `makeCheapConsolidator`（默认 `deepseek-flash`，可 `ELYS_CONSOLIDATE_MODEL` 覆盖）、`summarizeWithRules`（确定性降级）、`consolidateWithRules`、`consolidateCheap`（统一入口） |
+| `run-consolidate.mjs` | 改用廉价 adapter，去掉盘符硬编码 |
+
+**彻底去掉 Ollama 假设**：默认路径是 flash；无网/失败时降级到规则抽取；两者都写语义层，绝不动人写层。
+
+### 顺带修掉一个真 bug
+
+`pendingRecords` 把**巩固自己产出的 `sem-*` 节点**又当成"待巩固事件"——第二次巩固会把上次的产物再压一遍（死循环隐患）。已排除 `sem-*`。
+
+### 实测（真实 API，deepseek-flash）
+
+| 指标 | 值 |
+|---|---|
+| 待巩固事件 | 14 条 |
+| 产出 | **4 实体 + 1 关系 + 1 条语义节点** |
+| token | prompt 351 + completion 476 = **827** |
+| 耗时 | **5.8s** |
+| 成本 | 约 **¥0.001**（flash） |
+
+**产出质量（语义节点原文节选）：**
+
+> god-eye MCP 可用，能返回上海周边地震态势；DeepSeek API 网络可达但缺少 API key，USGS 地震数据源请求超时。
+> · god-eye 走本地 4173 端口，需配置 NO_PROXY，否则代理会截走 localhost 请求。
+> · net_probe 返回 401 表示网络可达，但缺少 API key。
+
+**所以呢**：巩固已经便宜到可以"每 10 轮无脑跑一次"，成本不再是决策变量。
+
+### 纪律确认
+
+- 默认仍关闭（`consolidateEvery=0`），不增加每轮成本
+- 失败不中断主循环（有 `rules-fallback` 兜底 + `fallbackReason` 留痕）
+- 守门员：写 `rule`/`prof` 直接抛错（测试覆盖）
+
+**测试**：`test-consolidate-cheap.mjs` 20 项；全量 532 项。
