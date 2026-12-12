@@ -11,20 +11,20 @@ export const VERSION = 'elys/1'
 
 /** 分类器：名称 → { code(二进制 1 字节), required, optional, intFields, nothere } */
 export const CLASSIFIERS = {
-  msg:  { ver: 1, code: 0, required: ['id'],              optional: ['seq','in','of','role','depth'], intFields: ['seq','depth'], nothere: ['in','of'] },
-  note: { ver: 1, code: 1, required: ['val'],             optional: ['id','seq','in','of','ev','lang','again','role','about','about.*','from.*'], intFields: ['seq','again'], nothere: ['in','of','ev','about'] },
-  tool: { ver: 1, code: 2, required: ['id','name','effects'], optional: ['seq','desc','args'], intFields: ['seq'], nothere: [] },
-  call: { ver: 1, code: 3, required: ['id','tool'],       optional: ['seq','in','of','arg.*','args','depth','again'], intFields: ['seq','depth','again'], nothere: ['in','of'] },
-  ret:  { ver: 1, code: 4, required: ['of','val'],        optional: ['id','seq','ev','ref','status','bytes','revises','code'], intFields: ['seq','bytes'], nothere: ['of','ev','ref'] },
-  art:  { ver: 1, code: 5, required: ['id','mime','bytes'], optional: ['seq','path','sha256','shape'], intFields: ['seq','bytes'], nothere: [] },
-  ev:   { ver: 1, code: 6, required: ['id','kind'],       optional: ['seq','src','detail'], intFields: ['seq'], nothere: [] },
-  ent:  { ver: 1, code: 7, required: ['id'],              optional: ['seq','kind','name','alias.*'], intFields: ['seq'], nothere: [] },
-  rel:  { ver: 1, code: 8, required: ['id','from','to','kind'], optional: ['seq','depth','weight'], intFields: ['seq','depth'], nothere: ['from','to'] },
-  time: { ver: 1, code: 9, required: ['val'],             optional: ['id','seq','kind'], intFields: ['seq'], nothere: [] },
+  msg:  { ver: 1, code: 0, required: ['id'],              optional: ['seq','in','of','role','depth','br'], intFields: ['seq','depth'], nothere: ['in','of'] },
+  note: { ver: 1, code: 1, required: ['val'],             optional: ['id','seq','in','of','ev','lang','again','role','about','about.*','from.*','br'], intFields: ['seq','again'], nothere: ['in','of','ev','about'] },
+  tool: { ver: 1, code: 2, required: ['id','name','effects'], optional: ['seq','desc','args','br'], intFields: ['seq'], nothere: [] },
+  call: { ver: 1, code: 3, required: ['id','tool'],       optional: ['seq','in','of','arg.*','args','depth','again','br'], intFields: ['seq','depth','again'], nothere: ['in','of'] },
+  ret:  { ver: 1, code: 4, required: ['of','val'],        optional: ['id','seq','ev','ref','status','bytes','revises','code','br'], intFields: ['seq','bytes'], nothere: ['of','ev','ref'] },
+  art:  { ver: 1, code: 5, required: ['id','mime','bytes'], optional: ['seq','path','sha256','shape','br'], intFields: ['seq','bytes'], nothere: [] },
+  ev:   { ver: 1, code: 6, required: ['id','kind'],       optional: ['seq','src','detail','br'], intFields: ['seq'], nothere: [] },
+  ent:  { ver: 1, code: 7, required: ['id'],              optional: ['seq','kind','name','alias.*','br'], intFields: ['seq'], nothere: [] },
+  rel:  { ver: 1, code: 8, required: ['id','from','to','kind'], optional: ['seq','depth','weight','br'], intFields: ['seq','depth'], nothere: ['from','to'] },
+  time: { ver: 1, code: 9, required: ['val'],             optional: ['id','seq','kind','br'], intFields: ['seq'], nothere: [] },
   // 人写层（2026-11-21）：规则、禁忌、风格。只由人或 API 写入；巩固器不可触碰。
-  rule: { ver: 1, code: 10, required: ['id','val'],       optional: ['seq','scope','priority','supersedes'], intFields: ['seq','priority'], nothere: [] },
+  rule: { ver: 1, code: 10, required: ['id','val'],       optional: ['seq','scope','priority','supersedes','br'], intFields: ['seq','priority'], nothere: [] },
   // 用户画像（2026-11-21）：全量记录，靠 level 决定是否影响回答
-  prof: { ver: 1, code: 11, required: ['id','val'],       optional: ['seq','level','topic','supersedes'], intFields: ['seq','level'], nothere: [] },
+  prof: { ver: 1, code: 11, required: ['id','val'],       optional: ['seq','level','topic','supersedes','br'], intFields: ['seq','level'], nothere: [] },
 }
 
 export const CLASS_BY_CODE = Object.fromEntries(
