@@ -20,6 +20,7 @@ import { Loop } from './loop.mjs'
 import { OpenAICompatAdapter } from './adapter.mjs'
 import { makeShellTool } from './shell.mjs'
 import { structureOf, evaluate } from './behavior.mjs'
+import { classifyTask, recommend, DEFAULT_TABLE } from './budget.mjs'
 
 /* ---------- 工具（每个用例一套独立沙箱） ---------- */
 function makeTools(workspace) {
@@ -269,8 +270,11 @@ const only = args.includes('--only') ? args[args.indexOf('--only') + 1] : null
 const promptOn = args.includes('--prompt') ? args[args.indexOf('--prompt') + 1] !== 'off' : true
 const skipSection = args.includes('--skip-section') ? args[args.indexOf('--skip-section') + 1] : null
 const set = args.includes('--set') ? args[args.indexOf('--set') + 1] : 'core'
+const budgetMode = args.includes('--budget') ? args[args.indexOf('--budget') + 1] : 'fixed'
+const tablePath = args.includes('--table') ? args[args.indexOf('--table') + 1] : null
 const asJson = args.includes('--json')
 
+const TABLE = tablePath && fs.existsSync(tablePath) ? JSON.parse(fs.readFileSync(tablePath, 'utf8')) : DEFAULT_TABLE
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'elysee-eval-'))
 const adapter = new OpenAICompatAdapter()
 
@@ -288,11 +292,13 @@ for (const c of cases) {
   const st = ElysStore.create(path.join(dir, 'eval.elys'))
   if (c.seed) c.seed(st)
 
+  const tier = classifyTask(c.task)
+  const REC = budgetMode === 'adaptive' ? recommend(tier, TABLE) : { tier, escalated: false, tokens: 32000, maxSteps: 8 }
   const loop = new Loop({
     store: st, model: adapter, tools: { ...makeTools(dir), ...(c.extraTools ? c.extraTools(dir) : {}) },
     artifactDir: path.join(dir, 'artifacts'),
     budget: {
-      tokens: 32000, maxSteps: 8, maxToolCalls: 12, recall: true, reminders: true,
+      tokens: REC.tokens, maxSteps: REC.maxSteps, maxToolCalls: 12, recall: true, reminders: true,
       prompt: promptOn ? (skipSection ? { skip: [skipSection] } : true) : false,
     },
   })
@@ -325,6 +331,8 @@ for (const c of cases) {
     tools: g('tools'),
     prompt: g('prompt'),
     cacheHit: g('cacheHit'),
+    tier,
+    budgetTokens: REC.tokens,
     ms: Date.now() - t0,
     behPass: beh.pass,
     behTotal: beh.total,
@@ -336,7 +344,7 @@ for (const c of cases) {
 
 const pass = results.filter((r) => r.pass).length
 if (asJson) {
-  console.log(JSON.stringify({ prompt: promptOn, pass, total: results.length, results, root: ROOT }, null, 2))
+  console.log(JSON.stringify({ prompt: promptOn, budget: budgetMode, pass, total: results.length, results, root: ROOT }, null, 2))
 } else {
   console.log(`\n=== 结果：${pass}/${results.length} ===`)
   console.log('  用例                 结果  步  工具  prompt  cache   耗时')

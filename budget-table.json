@@ -1,0 +1,17 @@
+{
+  "qa": {
+    "tokens": 3000,
+    "steps": 2,
+    "source": "p75/n=4"
+  },
+  "single_read": {
+    "tokens": 16000,
+    "steps": 5,
+    "source": "default"
+  },
+  "multi_step": {
+    "tokens": 5000,
+    "steps": 3,
+    "source": "p75/n=3"
+  }
+}
