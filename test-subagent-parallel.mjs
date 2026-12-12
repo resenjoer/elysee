@@ -46,11 +46,16 @@ console.log('\n[2] 多个子代理真并发\n')
   const childModel = { complete: async () => { await sleep(300); return { text: '子任务完成' } } }
   const subTool = makeSubagentTool({ model: childModel, tools: {}, workspace: DIR })
 
+  // 先量串行基线（同样 3 次 300ms），再量并发，用比值判断（不受机器负载影响）
+  const s0 = Date.now()
+  for (let i = 0; i < 3; i++) await subTool.run({ task: '基线' })
+  const serialMs = Date.now() - s0
+
   const loop = new Loop({ store: st, model, tools: { [SUBAGENT_TOOL]: subTool }, artifactDir: path.join(DIR, 'art') })
   const t0 = Date.now()
   await loop.runTurn('开三个子代理')
   const ms = Date.now() - t0
-  ok('三个子代理并发（<900ms，串行需 900ms+）', ms < 900, ms + 'ms')
+  ok(`三个子代理并发（并发 ${ms}ms < 串行 ${serialMs}ms 的 70%）`, ms < serialMs * 0.7, `${ms}ms vs ${serialMs}ms`)
   const rets = st.readAll().filter((r) => r.cls === 'ret')
   ok('三个结果都落账', rets.length === 3, String(rets.length))
   ok('seq 单调', st.readAll().every((r, i, a) => i === 0 || a[i - 1].seq < r.seq))
