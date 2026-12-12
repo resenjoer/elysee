@@ -1,9 +1,14 @@
 // trace.mjs —— 把一轮"最小循环"的每一步打印出来（用假模型，不花钱）
 import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { ElysStore } from './store.mjs'
 import { Loop } from './loop.mjs'
 
-const DIR = 'D:/ai content/ds/_out/elys-trace'
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const DIR = process.env.ELYS_TRACE_DIR
+  ? path.resolve(process.env.ELYS_TRACE_DIR)
+  : path.resolve(HERE, '..', '_out', 'elys-trace')
 fs.rmSync(DIR, { recursive: true, force: true })
 fs.mkdirSync(DIR, { recursive: true })
 

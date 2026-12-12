@@ -13,12 +13,22 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import { ElysStore } from './store.mjs'
 
-const MEM = 'D:/ai content/ds/exo/memory'
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+
+/**
+ * 记忆库默认位置：优先环境变量，其次相对本模块定位（不写死盘符）。
+ * EXO_MEMORY_DIR=/path/to/exo/memory
+ */
+const DEFAULT_MEM_DIR = process.env.EXO_MEMORY_DIR
+  ? path.resolve(process.env.EXO_MEMORY_DIR)
+  : path.resolve(HERE, '..', 'memory')
+
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16)
 
-export function importMemory({ targetFile, memDir = MEM, dryRun = false } = {}) {
+export function importMemory({ targetFile, memDir = DEFAULT_MEM_DIR, dryRun = false } = {}) {
   const sources = {
     digests: path.join(memDir, 'digests', '_write.jsonl'),
     concepts: path.join(memDir, 'concepts', 'logic.md'),

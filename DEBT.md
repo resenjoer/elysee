@@ -210,6 +210,6 @@ CLI：`elys archive [--older-than N] [--yes]` / `elys packs` / `elys restore <id
 
 | # | 现象 | 根因 | 修法 / 归属 |
 |---|---|---|---|
-| G1 | `import-memory.mjs:18` 硬编码 `D:/ai content/ds/exo/memory`，`trace.mjs:6` 硬编码 `D:/ai content/ds/_out/elys-trace`，且 `portability-lint.mjs` 未报出 | `portability-lint.mjs` 仅匹配反斜杠 `C:\` / `powershell` / `win32`，漏检正斜杠盘符 `D:/` | 迁 Linux 时改环境变量/相对路径，并增强 `portability-lint.mjs` 盘符规则（归 `MIGRATION.md`） |
+| ~~G1~~ | ~~硬编码盘符路径~~ ✅ **2026-12-12 已修**：`import-memory.mjs` 改 `EXO_MEMORY_DIR`/相对定位，`trace.mjs` 改 `ELYS_TRACE_DIR`/相对定位，lint 补"正斜杠盘符"规则并自测 | `portability-lint.mjs` 仅匹配反斜杠 `C:\` / `powershell` / `win32`，漏检正斜杠盘符 `D:/` | 迁 Linux 时改环境变量/相对路径，并增强 `portability-lint.mjs` 盘符规则（归 `MIGRATION.md`） |
 | G2 | `loop.mjs` 已涨至 566 行（原记 508 行）；9 文件内核+格式层合计 1,679 行（主内核 4 文件 1,047 行） | 功能不断追加进 `loop.mjs` | 按 `ROADMAP.md` D4 拆出预算/工具循环/附言编排 |
 | G3 | `ui/style.css` 的 `#app` 网格定义 3 行（`48px 1fr 34px`），但 `ui/index.html` 有 4 个直系子元素（含 `.composer`），且页面品牌仍写 `ELYS` | 早期半成品 UI 骨架中途被叫停 | 归并入 C5 前端重做时一并清理 |

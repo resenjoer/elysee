@@ -8,6 +8,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const ALLOW = new Set(['paths.mjs', 'sandbox.mjs', 'shell.mjs'])
 const SKIP = /^(test-|bench|run-real|run-consolidate|make-|verify-|portability-lint|arxiv|feasibility|attenuation|trace)/
@@ -16,7 +17,8 @@ const PATTERNS = [
   { re: /powershell|PowerShell/, why: '写死了 PowerShell 解释器' },
   { re: /\bwin32\b/, why: '写死了平台分支（应集中在 paths/sandbox）' },
   { re: /process\.platform/, why: '平台判断散落（应集中在 paths/sandbox）' },
-  { re: /[A-Za-z]:\\\\/, why: '写死了 Windows 盘符路径' },
+  { re: /[A-Za-z]:\\\\/, why: '写死了 Windows 盘符路径（反斜杠）' },
+  { re: /['"`][A-Za-z]:\//, why: '写死了 Windows 盘符路径（正斜杠，旧规则会漏）' },
   { re: /path\.win32/, why: '显式使用 win32 路径 API' },
 ]
 
@@ -51,11 +53,15 @@ if (violations === 0) {
   report.forEach((r) => console.log(r))
 }
 
-/* 附加检查：账本文件里不应有反斜杠路径 */
-const ledgerDirs = [
-  'D:/ai content/ds/_out/elys-real-run',
-  'D:/ai content/ds/_out/elys-archdemo',
-]
+/* 附加检查：账本文件里不应有反斜杠路径
+   目录来源：环境变量 ELYS_LEDGER_DIRS（用 ; 或 : 分隔），否则用相对本目录的默认值 */
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const ledgerDirs = process.env.ELYS_LEDGER_DIRS
+  ? process.env.ELYS_LEDGER_DIRS.split(/[;:]/).filter(Boolean)
+  : [
+      path.resolve(HERE, '..', '_out', 'elys-real-run'),
+      path.resolve(HERE, '..', '_out', 'elys-archdemo'),
+    ]
 let badLedger = 0
 for (const d of ledgerDirs) {
   if (!fs.existsSync(d)) continue
