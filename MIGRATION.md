@@ -22,7 +22,7 @@
 ```
 paths.mjs     —— 路径分隔符、默认 shell
 sandbox.mjs   —— 执行后端（none/workspace/docker/bwrap/seatbelt/win-acl）
-store.mjs     —— 文件打开方式（a+/r+）
+shell.mjs     —— 默认 shell 调用（与 portability-lint.mjs 放行名单一致）
 ```
 
 **内核其余部分不得出现 `\`、`C:`、`powershell`、`win32` 之类的字面量。**
@@ -70,6 +70,7 @@ Get-ChildItem *.mjs | Where-Object { $_.Name -notmatch '^(test-|bench|run-|make-
 | 项 | 影响 | 计划 |
 |---|---|---|
 | `win-acl` 未实现 | Windows 上没有强制隔离，只有协作式检查 | 可选：后续用 koffi 补 |
+| `import-memory.mjs:18` 与 `trace.mjs:6` 硬编码 `D:/` | 非本机/Linux 跑默认值必报找不到路径（且 `portability-lint.mjs` 漏检正斜杠盘符 `D:/`） | 迁移前改为环境变量/相对路径，并补齐静态检查 |
 | 测试里有 `D:/ai content/...` 硬编码 | 测试在 Linux 上要改路径 | 迁移动工时统一改成 `os.tmpdir()` |
 | `bench-*.mjs` 里写死本机路径 | 同上 | 同上 |
 | 无文件锁 | 两个进程同时写会坏 seq | 迁移后若有并发需求再做 |
@@ -98,8 +99,8 @@ console.log('记录数', recs.length, '含反斜杠路径', bad.length)
 
 | 平台 | 结果 |
 |---|---|
-| Windows（Node 24） | **351 项全过** |
-| Linux / WSL Ubuntu（Node 22） | **350 项全过** |
+| Windows（Node 24） | **351 项全过**（2026-11-21 基线）；截至 2026-12-12 回归扩至 **512 项全过** |
+| Linux / WSL Ubuntu（Node 22） | **350 项全过**（2026-11-21 基线；新模块待随迁复跑） |
 
 **结论：可迁移不是口号，是跑出来的。**
 

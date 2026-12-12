@@ -10,7 +10,7 @@
 
 | 判据 | 阈值 |
 |---|---|
-| 核心代码行数 | **≤ 1500 行**（不含测试与适配器） |
+| 核心代码行数 | **≤ 1500 行**（主内核 `store/viewport/loop/validate` 4 文件当前 1047 行；若计入 ELYS 格式层共 9 文件为 1679 行，由 D4 拆 `loop.mjs` 控规模） |
 | 运行时依赖 | **0 个**（只用 Node 标准库） |
 | 每轮固定开销 | **≤ 5 ms**（不含模型调用） |
 | 抽象层数 | 从输入到落盘 **≤ 4 层** |
@@ -74,7 +74,7 @@
 
 ---
 
-*本文件优先级高于其他文档。冲突时以此为准。*`n`n> 命名见 `NAMING.md`：ELYS=语言，Elysia=模型，Elysee=harness。
+> 命名见 `NAMING.md`：ELYS=语言，Elysia=模型，Elysee=harness。
 
 ---
 
@@ -119,6 +119,11 @@
 ### 6.4 自检
 
 ```powershell
-# 应当永远无输出
+# 应当永远无输出（Windows PowerShell / POSIX）
 Select-String -Path *.mjs -Pattern 'blocklist|denylist|blacklist|contentFilter|moderation|敏感词'
+# grep -rnE 'blocklist|denylist|blacklist|contentFilter|moderation|敏感词' *.mjs
 ```
+
+---
+
+*本文件优先级高于其他文档（含 §六 无墙硬纪律）。冲突时以此为准。*

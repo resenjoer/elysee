@@ -47,10 +47,13 @@ Elysee（harness）
 | 主循环（步数/工具/预算/熔断） | `loop.mjs` |
 | 视窗投影（token 预算） | `viewport.mjs` |
 | 召回（四线 + 打分） | `recall.mjs` |
+| 检索扩展 + 混合向量召回 | `expand.mjs` / `embed.mjs` / `vecindex.mjs` / `hybrid.mjs` |
 | 巩固（情景→语义） | `consolidate.mjs` |
+| 记忆库导入 | `import-memory.mjs` |
 | 规则层 / 画像层 | `rules.mjs` / `profile.mjs` |
 | 提示词七节 | `prompt.mjs` |
 | 事件附言 | `reminders.mjs` |
+| 评测 / 裁判 / 观测 | `eval.mjs` / `behavior.mjs` / `rubric.mjs` / `judge.mjs` / `stats.mjs` |
 | 子代理 | `subagent.mjs` |
 | 沙箱 / shell | `sandbox.mjs` / `shell.mjs` |
 | 扩展端口 | `port.mjs` / `extensions.mjs` |
@@ -80,8 +83,10 @@ Elysee（harness）
 
 ## 四、需要后续修正的地方
 
-| 位置 | 现状 | 应改为 |
+| 位置 | 现状 | 应改为 / 状态 |
 |---|---|---|
-| `PRINCIPLES.md` 标题 | "ELYS Harness · 核心理念" | "Elysee · 核心理念" |
-| `PLAN.md` 标题 | "ELYS 计划表" | "Elysee 计划表" |
-| `prompt.mjs` 身份 | 已写 Elysee ✅ | — |
+| `PRINCIPLES.md` 标题 | 已为 "Elysee · 核心理念" | ✅ 已修正 |
+| `PLAN.md` 标题 | 已为 "Elysee 计划表" | ✅ 已修正 |
+| `DEBT.md` 标题 | 已改为 "Elysee 技术债账本" | ✅ 已修正（2026-12-12） |
+| `prompt.mjs` 身份 | 已写 Elysee | ✅ |
+| `ui/index.html` 标题与顶栏品牌 | 仍为 `ELYS` | 待 C5 前端重做时一并改为 `Elysee` |

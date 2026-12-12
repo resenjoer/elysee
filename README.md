@@ -55,8 +55,10 @@ npm test                             # 全部测试
   validate 引用方向 / 枚举 / 必填
 
 外部（可换）
-  recall   四线召回（实体 / 关系 / 时间 / 文本）+ 指针
+  recall / expand  四线召回（实体 / 关系 / 时间 / 文本）+ 联想词 RRF + 指针
+  embed / vecindex / hybrid  可选向量混合召回（默认关闭，可重建派生索引）
   consolidate 情景 → 语义（规则 / 本地模型 / API 三档）
+  eval / rubric / judge / stats  真实任务评测 + 成对裁判 + 可观测性
   prompt   七节提示词；reminders 事件附言
   sandbox  多后端（none / workspace / docker / bwrap / seatbelt）
   port / extensions  可关闭的扩展接缝
@@ -72,7 +74,7 @@ npm test                             # 全部测试
 | 语义召回 | 同批任务 1/4 → **4/4** |
 | 写入吞吐 | 6–11 万条/秒 |
 | 二进制镜像 | 文本体积 74%，带 CRC |
-| 测试 | 445 项（Windows 445 / Linux 444） |
+| 测试 | 512 项（Windows 实测全过；Linux 需随新模块复跑） |
 | 依赖 | **0** |
 
 ---
@@ -83,7 +85,7 @@ npm test                             # 全部测试
 
 ## 文档
 
-`NAMING.md` 命名 · `PLAN.md` 计划 · `DEBT.md` 债务账本 · `MIGRATION.md` 可迁移约定 · `COMMS.md` 沟通约定 · `FEASIBILITY.md` 查表式可行性测算
+`ROADMAP.md` 路线图（唯一依据） · `PRINCIPLES.md` 原则 · `NAMING.md` 命名 · `DEBT.md` 债务账本 · `MIGRATION.md` 可迁移约定 · `COMMS.md` 沟通约定 · `CACHE.md` 缓存实测 · `FEASIBILITY.md` 查表式可行性测算 · `STATUS.md` / `PLAN.md`（历史快照）
 
 ## 许可
 
