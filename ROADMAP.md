@@ -150,7 +150,7 @@ C  ⏸ C1–C4 冻结待日用体感 ；▶ C5 前端（当前推进项）
 D  ⏸ D1–D6 挂起（后端已封盘）
 ```
 
-**测试**：605 项全过（Windows，30 组测试 + `demo.elys`；Linux 需随新模块复跑）
+**测试**：608 项全过（Windows，30 组测试 + `demo.elys`；Linux 需随新模块复跑）
 **提交**：git 已建基线，改动逐次提交
 
 ---
@@ -635,14 +635,14 @@ PRINCIPLES §6.4 无墙自检 → ✅ 无输出
 ### 修复与对比实测
 - `import-dsh.mjs`：新增 `isSystemInjected` 与 bigram `jaccard` 去重，首问/末答置前；
 - `import-memory.mjs`：改用 `fileURLToPath(import.meta.url)` 修复 CLI 入口；
-- `recall.mjs`：新增 `sourceTierWeight`（`sem-mem-*`/`sem-conc-*` 1.25 > 巩固 1.0 > `sem-dsh-*` 0.75 > `sem-dsh-*-t*` 0.55），`lineRecent` 优先非碎片。
+- `recall.mjs`：落地**用户句（`user`）/ AI 句（`ai`）双分层**（索引、可选 `layer` 过滤、双块渲染 `【用户原话】`/`【AI 摘要/结论】`）与 `sourceTierWeight`（用户直记 1.30 > 原始提问碎片 1.25 > 手写/窗口摘要 1.10 > AI 巩固 1.00 > DSH 机械概览 0.80），`lineRecent` 双层平衡兜底（2 用户 + 1 AI）。
 
 | 指标 | 修复前（48 节点） | 修复后（49 节点：20 手写 + 29 会话） |
 |---|---|---|
 | 可疑近重复对（>0.85） | **61 对** | **0 对**（最高 0.848） |
-| 改写查询 · 词法命中 | 0/4 | **2/4**（恢复至 20 节点基线） |
+| 改写查询 · 词法命中 | 0/4 | **2/4**（恢复至 20 节点基线，且用户碎片与实体摘要并存） |
 | 改写查询 · 混合命中 | 0/4 | **2/4**（恢复至 20 节点基线） |
 
 ### 里程碑状态
-- 全量测试 `node test-all.mjs`：**605 项通过 / 0 失败**（`portability-lint.mjs` 与 `PRINCIPLES §6.4` 均通过）。
+- 全量测试 `node test-all.mjs`：**608 项通过 / 0 失败**（`portability-lint.mjs` 与 `PRINCIPLES §6.4` 均通过）。
 - **后端至此正式封盘**，暂停新增机制与抽象拍板（`C1–C4` / `B8` 冻结），全面转入 **C5 前端 UI 开发**，先交付可日常对话使用的界面。

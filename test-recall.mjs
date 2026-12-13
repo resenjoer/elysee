@@ -111,24 +111,34 @@ console.log('\n[9] 排序：E 优先于 X\n')
   ok('E 排在 X 前', firstE === -1 || firstX === -1 || firstE < firstX, JSON.stringify(r.map((x) => [x.id, x.why, x.score])))
 }
 
-console.log('\n[10] 来源权重分层：手写 > 巩固 > 会话摘要 > 会话片段\n')
+console.log('\n[10] 用户句/AI句分层与权重：用户提问碎片 > 手写摘要 > AI 巩固 > DSH 机械概览\n')
 {
   ok('分层权重顺序正确',
-    sourceTierWeight('sem-mem-w') > sourceTierWeight('sem-99') &&
-    sourceTierWeight('sem-99') > sourceTierWeight('sem-dsh-abc') &&
-    sourceTierWeight('sem-dsh-abc') > sourceTierWeight('sem-dsh-abc-t1'))
+    sourceTierWeight('sem-u1', 'user') > sourceTierWeight('sem-dsh-abc-t1', 'user') &&
+    sourceTierWeight('sem-dsh-abc-t1', 'user') > sourceTierWeight('sem-mem-w', 'assistant') &&
+    sourceTierWeight('sem-mem-w', 'assistant') > sourceTierWeight('sem-99', 'assistant') &&
+    sourceTierWeight('sem-99', 'assistant') > sourceTierWeight('sem-dsh-abc', 'assistant'))
 
   const st2 = ElysStore.create(DIR + '/tier.elys')
   st2.append({ cls: 'msg', id: 't1', role: 'user' })
-  // seq 从低到高故意逆着优先级放：最老的是手写摘要，最新的是会话片段
-  st2.append({ cls: 'note', id: 'sem-mem-w', role: 'assistant', 'from.1': 1, val: '记忆权重分层设计要点总结' })
-  st2.append({ cls: 'note', id: 'sem-99', role: 'assistant', 'from.1': 1, val: '记忆权重分层巩固结论' })
-  st2.append({ cls: 'note', id: 'sem-dsh-abc', role: 'assistant', 'from.1': 1, val: '记忆权重分层会话摘要' })
+  // 故意把原始提问碎片放最早（seq 最低），手写摘要放最晚（seq 最高），验证权重确实胜过单纯 recency
   st2.append({ cls: 'note', id: 'sem-dsh-abc-t1', role: 'user', 'from.1': 1, val: '记忆权重分层原始提问碎片' })
+  st2.append({ cls: 'note', id: 'sem-dsh-abc', role: 'assistant', 'from.1': 1, val: '记忆权重分层会话摘要' })
+  st2.append({ cls: 'note', id: 'sem-99', role: 'assistant', 'from.1': 1, val: '记忆权重分层巩固结论' })
+  st2.append({ cls: 'note', id: 'sem-mem-w', role: 'assistant', 'from.1': 1, val: '记忆权重分层设计要点总结' })
   const idx2 = buildIndex(st2.readAll(), { file: DIR + '/tier.elys' })
-  const ranked = recall('记忆权重分层', { index: idx2, maxItems: 10 }).map((x) => x.id)
-  const expected = ['sem-mem-w', 'sem-99', 'sem-dsh-abc', 'sem-dsh-abc-t1']
-  ok('召回排序按来源层而非仅按新近度', JSON.stringify(ranked) === JSON.stringify(expected), JSON.stringify(ranked))
+  const allHits = recall('记忆权重分层', { index: idx2, maxItems: 10 })
+  const ranked = allHits.map((x) => x.id)
+  const expected = ['sem-dsh-abc-t1', 'sem-mem-w', 'sem-99', 'sem-dsh-abc']
+  ok('原始提问碎片排在手写摘要前面', JSON.stringify(ranked) === JSON.stringify(expected), JSON.stringify(ranked))
+
+  const userOnly = recall('记忆权重分层', { index: idx2, maxItems: 10, layer: 'user' })
+  const aiOnly = recall('记忆权重分层', { index: idx2, maxItems: 10, layer: 'ai' })
+  ok('layer=user 只返回用户句', userOnly.length === 1 && userOnly[0].id === 'sem-dsh-abc-t1', JSON.stringify(userOnly.map((x) => x.id)))
+  ok('layer=ai 只返回 AI 句', aiOnly.length === 3 && aiOnly.every((x) => x.layer === 'ai'), JSON.stringify(aiOnly.map((x) => x.id)))
+
+  const rendered = renderRecallBlock(allHits)
+  ok('渲染块包含用户原话与 AI 摘要/结论双分层', rendered.includes('【用户原话】') && rendered.includes('【AI 摘要/结论】'), rendered)
   st2.close()
 }
 
