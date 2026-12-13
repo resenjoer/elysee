@@ -107,7 +107,9 @@ function lineRel(seedEnts, index) {
 }
 
 function lineRecent(index) {
-  return index.sems.slice(-RECENT_SEMS).map((s) => ({ seq: s.seq, why: 'T' }))
+  const primary = index.sems.filter((s) => !/^sem-dsh-.*-t\d+$/.test(String(s.id || '')))
+  const pool = primary.length >= RECENT_SEMS ? primary : index.sems
+  return pool.slice(-RECENT_SEMS).map((s) => ({ seq: s.seq, why: 'T' }))
 }
 
 function lineText(query, index) {
@@ -122,6 +124,15 @@ function lineText(query, index) {
 /* ---------- 合并打分 ---------- */
 
 const WHY_WEIGHT = { E: 3, R: 2, T: 0.5, X: 1 }
+
+/** 来源层级权重：手写摘要/概念树 > 巩固结论 > 会话摘要 > 原始会话片段 */
+export function sourceTierWeight(id) {
+  const s = String(id || '')
+  if (s.startsWith('sem-mem-') || s.startsWith('sem-conc-')) return 1.25
+  if (/^sem-dsh-.*-t\d+$/.test(s)) return 0.55
+  if (s.startsWith('sem-dsh-')) return 0.75
+  return 1.0
+}
 
 export function recall(query, { index, budgetTokens = DEFAULT_BUDGET, maxItems = DEFAULT_MAX } = {}) {
   if (!index || !query) return []
@@ -156,7 +167,8 @@ export function recall(query, { index, budgetTokens = DEFAULT_BUDGET, maxItems =
     const recency = seq / maxSeq                    // 0..1
     const relW = h.weight || 0
     const textBonus = Math.min((h.hits || 0) * 0.4, 1.2)
-    const score = (h.base || 1) + 0.5 * recency + 0.3 * relW + textBonus
+    const tier = sourceTierWeight(sem.id)
+    const score = ((h.base || 1) + 0.5 * recency + 0.3 * relW + textBonus) * tier
     items.push({
       kind: 'sem',
       id: sem.id,
@@ -215,4 +227,4 @@ export function expand(ptr, { records, file = '' } = {}) {
   }
 }
 
-export default { buildIndex, recall, renderRecallBlock, expand }
+export default { buildIndex, recall, renderRecallBlock, expand, sourceTierWeight }

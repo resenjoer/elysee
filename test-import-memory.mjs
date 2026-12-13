@@ -2,8 +2,12 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { ElysStore } from './store.mjs'
 import { importMemory } from './import-memory.mjs'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
 
 let pass = 0, fail = 0
 const ok = (n, c, e = '') => { if (c) { pass++; console.log('  ✅ ' + n) } else { fail++; console.log('  ❌ ' + n + '  ' + e) } }
@@ -59,6 +63,13 @@ ok('二次导入被跳过', r2.skipped === true, JSON.stringify(r2))
 const st2 = ElysStore.open(target)
 ok('记录数没变', st2.readAll().length === recs.length, String(st2.readAll().length))
 st2.close()
+
+// CLI 入口冒烟（确保含空格路径下直接执行不静默跳过）
+const cli = spawnSync(process.execPath, [path.join(HERE, 'import-memory.mjs'), path.join(DIR, 'cli-dry.elys'), '--dry'], {
+  env: { ...process.env, EXO_MEMORY_DIR: MEM },
+  encoding: 'utf8',
+})
+ok('CLI 入口正常执行', cli.status === 0 && (cli.stdout || '').includes('"windows"'), `status=${cli.status} out=${cli.stdout}`)
 
 console.log(`\n结果：通过 ${pass} / 失败 ${fail}`)
 process.exit(fail ? 1 : 0)

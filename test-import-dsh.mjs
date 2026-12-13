@@ -5,7 +5,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { ElysStore } from './store.mjs'
 import { decompressMultiFrame } from './zstd-frame.mjs'
-import { parseSession, summarizeSession, importDsh, listSessions } from './import-dsh.mjs'
+import { parseSession, summarizeSession, importDsh, listSessions, isSystemInjected, topicFragments } from './import-dsh.mjs'
 
 let pass = 0, fail = 0
 const ok = (n, c, e = '') => { if (c) { pass++; console.log('  ✅ ' + n) } else { fail++; console.log('  ❌ ' + n + '  ' + e) } }
@@ -94,6 +94,29 @@ console.log('\n[3] 导入：过滤 / 幂等\n')
   ok('dry 不写记录', r3.records === 0, String(r3.records))
 
   fs.rmSync(ROOT, { recursive: true, force: true })
+}
+
+console.log('\n[4] 质量门：过滤 DSH 系统注入与高相似片段\n')
+{
+  const lines = [
+    JSON.stringify({ type: 'session/start', id: 'sid-q', cwd: 'D:/proj/elys', createdAt: '2026-12-12T10:00:00Z' }),
+    JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'The approval policy changed from "ask" to "never" (changed by the user).' }] } }),
+    JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'Current runtime context. This snapshot supersedes earlier runtime-context snapshots.' }] } }),
+    JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'Time sampled while preparing turn 1, step 1: 2026-10-21T11:54:06+08:00[Asia/Shanghai]' }] } }),
+    JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'Agent 77874ad6-0580-452e-b267-ceac272e65c2 sent a message: 内部消息' }] } }),
+    JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '请帮我检查账本里的视图投影和四线召回打分是否存在缺陷。' }] } }),
+    JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '帮我检查账本里的视图投影和四线召回打分是否存在问题并修掉。' }] } }),
+    JSON.stringify({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已完成四线召回分层权重修复。' }] } } }),
+  ]
+  ok('识别系统注入样本', isSystemInjected('The approval policy changed from "ask" to "never"'))
+  ok('真实人类提问不被误拦', !isSystemInjected('请帮我检查账本里的视图投影和四线召回打分是否存在缺陷。'))
+  const s = parseSession(lines.join('\n'))
+  ok('系统注入全部滤除，仅剩 2 条真实提问', s.userMsgs.length === 2, String(s.userMsgs.length))
+  ok('真实首问对齐人类第一句', s.userMsgs[0].startsWith('请帮我检查账本里的视图投影'), s.userMsgs[0])
+  const topics = topicFragments(s.userMsgs)
+  ok('高度相似片段只留 1 条', topics.length === 1, JSON.stringify(topics))
+  const sum = summarizeSession(s)
+  ok('摘要含真实首问而非系统模板', sum.summary.includes('请帮我检查') && !sum.summary.includes('approval policy'), sum.summary)
 }
 
 console.log(`\n结果：通过 ${pass} / 失败 ${fail}`)

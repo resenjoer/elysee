@@ -129,7 +129,7 @@ export function importMemory({ targetFile, memDir = DEFAULT_MEM_DIR, dryRun = fa
 }
 
 /* ---------- CLI ---------- */
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, ''))) {
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const target = process.argv[2]
   if (!target) {
     console.error('用法: node import-memory.mjs <目标账本.elys> [--dry]')

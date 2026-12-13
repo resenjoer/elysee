@@ -1,6 +1,6 @@
 // test-recall.mjs —— 语义召回：四条线、防环、预算、路径
 import { ElysStore } from './store.mjs'
-import { buildIndex, recall, renderRecallBlock, expand } from './recall.mjs'
+import { buildIndex, recall, renderRecallBlock, expand, sourceTierWeight } from './recall.mjs'
 
 import fs from 'node:fs'
 const DIR = 'D:/ai content/ds/_out/elys-recall'
@@ -109,6 +109,27 @@ console.log('\n[9] 排序：E 优先于 X\n')
   const firstE = r.findIndex((x) => x.why === 'E')
   const firstX = r.findIndex((x) => x.why === 'X')
   ok('E 排在 X 前', firstE === -1 || firstX === -1 || firstE < firstX, JSON.stringify(r.map((x) => [x.id, x.why, x.score])))
+}
+
+console.log('\n[10] 来源权重分层：手写 > 巩固 > 会话摘要 > 会话片段\n')
+{
+  ok('分层权重顺序正确',
+    sourceTierWeight('sem-mem-w') > sourceTierWeight('sem-99') &&
+    sourceTierWeight('sem-99') > sourceTierWeight('sem-dsh-abc') &&
+    sourceTierWeight('sem-dsh-abc') > sourceTierWeight('sem-dsh-abc-t1'))
+
+  const st2 = ElysStore.create(DIR + '/tier.elys')
+  st2.append({ cls: 'msg', id: 't1', role: 'user' })
+  // seq 从低到高故意逆着优先级放：最老的是手写摘要，最新的是会话片段
+  st2.append({ cls: 'note', id: 'sem-mem-w', role: 'assistant', 'from.1': 1, val: '记忆权重分层设计要点总结' })
+  st2.append({ cls: 'note', id: 'sem-99', role: 'assistant', 'from.1': 1, val: '记忆权重分层巩固结论' })
+  st2.append({ cls: 'note', id: 'sem-dsh-abc', role: 'assistant', 'from.1': 1, val: '记忆权重分层会话摘要' })
+  st2.append({ cls: 'note', id: 'sem-dsh-abc-t1', role: 'user', 'from.1': 1, val: '记忆权重分层原始提问碎片' })
+  const idx2 = buildIndex(st2.readAll(), { file: DIR + '/tier.elys' })
+  const ranked = recall('记忆权重分层', { index: idx2, maxItems: 10 }).map((x) => x.id)
+  const expected = ['sem-mem-w', 'sem-99', 'sem-dsh-abc', 'sem-dsh-abc-t1']
+  ok('召回排序按来源层而非仅按新近度', JSON.stringify(ranked) === JSON.stringify(expected), JSON.stringify(ranked))
+  st2.close()
 }
 
 st.close()

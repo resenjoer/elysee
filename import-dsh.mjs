@@ -21,6 +21,37 @@ export const DEFAULT_DSH_DIR = process.env.DSH_SESSIONS_DIR
 const EXCLUDE = [/9752~82B1~9C7C/, /persona/i, /私密/, /credentials/i, /\.dsh[\\/]keys/]
 
 
+/** 拦截 DSH 内部注入的系统消息（不能当成人类提问或话题片段） */
+const SYS_INJECTED = [
+  /^The approval policy changed/i,
+  /^Current runtime context\./i,
+  /^Time sampled while preparing turn/i,
+  /^Agent\s+[0-9a-f-]{8,}\s+sent a message:/i,
+  /^(Additional\s+)?Instructions from:/i,
+  /^<(system-reminder|turn_aborted|environment_context)/i,
+]
+
+export function isSystemInjected(text) {
+  const t = String(text || '').trim()
+  return !t || SYS_INJECTED.some((re) => re.test(t))
+}
+
+function bigrams(s) {
+  const clean = String(s || '').toLowerCase().replace(/\s+/g, '')
+  const set = new Set()
+  for (let i = 0; i + 1 < clean.length; i++) set.add(clean.slice(i, i + 2))
+  return set
+}
+
+export function jaccard(a, b) {
+  const A = bigrams(a)
+  const B = bigrams(b)
+  if (!A.size || !B.size) return 0
+  let inter = 0
+  for (const x of A) if (B.has(x)) inter++
+  return inter / (A.size + B.size - inter)
+}
+
 /** 去掉含敏感标记的句子（保留其余内容） */
 export function stripSensitive(text) {
   const SENSITIVE = /(system-reminder|青花鱼|人格侧写|persona|credentials|api[_-]?key|sk-[A-Za-z0-9]{10})/i
@@ -54,7 +85,7 @@ export function parseSession(text) {
     const d = j.data || {}
     if (j.type === 'user/message') {
       const t = clip(textOf(d.content), 400)
-      if (t) out.userMsgs.push(t)
+      if (t && !isSystemInjected(t)) out.userMsgs.push(t)
     } else if (j.type === 'assistant/message') {
       const t = clip(textOf(d.message?.content), 400)
       if (t) out.asstMsgs.push(t)
@@ -68,18 +99,17 @@ export function parseSession(text) {
   return out
 }
 
-/** 一个会话 → 一段可复用摘要 + 结构化统计 */
-/** 从用户提问里抽"话题片段"（去重、去寒暄、限长） */
-export function topicFragments(userMsgs, max = 5) {
+/** 从用户提问里抽"话题片段"（过滤系统注入、去重、去寒暄、限长） */
+export function topicFragments(userMsgs, max = 3) {
   const out = []
-  // 噪声与敏感内容：一律不导入（隐私优先）
+  // 噪声、系统注入与敏感内容：一律不导入（质量与隐私优先）
   const NOISE = /^(hi|hello|你好|在吗|ok|好的|继续|嗯|谢谢|test)/i
   const SENSITIVE = /(system-reminder|青花鱼|人格侧写|persona|credentials|api[_-]?key|sk-[A-Za-z0-9]{10})/i
   for (const m of userMsgs || []) {
     const v = clip(m, 160)
-    if (v.length < 12 || NOISE.test(v) || SENSITIVE.test(v)) continue
-    // 去掉重复度过高的（前 12 个字相同就算重复）
-    if (out.some((x) => x.slice(0, 12) === v.slice(0, 12))) continue
+    if (v.length < 18 || isSystemInjected(v) || NOISE.test(v) || SENSITIVE.test(v)) continue
+    // 去掉前缀或双字相似度过高的重复片段
+    if (out.some((x) => x.slice(0, 12) === v.slice(0, 12) || jaccard(x, v) > 0.55)) continue
     out.push(v)
     if (out.length >= max) break
   }
@@ -91,14 +121,10 @@ export function summarizeSession(s) {
     .map(([k, v]) => `${k}×${v}`).join('、') || '无'
   const first = s.userMsgs[0] || ''
   const last = s.asstMsgs[s.asstMsgs.length - 1] || ''
-  const summary = [
-    `${s.cwd || '(未知目录)'} 的会话`,
-    `提问 ${s.userMsgs.length} 次`,
-    `工具 ${tools}`,
-    s.errors ? `失败 ${s.errors} 次` : '无失败',
-    first ? `首问：${clip(first, 120)}` : '',
-    last ? `末答：${clip(last, 200)}` : '',
-  ].filter(Boolean).join('；')
+  const wsName = String(s.cwd || '').split(/[\\/]/).filter(Boolean).pop() || 'session'
+  const head = [first ? `首问：${clip(first, 120)}` : '', last ? `末答：${clip(last, 180)}` : ''].filter(Boolean).join('；')
+  const meta = `${s.userMsgs.length} 问，工具 ${tools}${s.errors ? `，失败 ${s.errors}` : ''}`
+  const summary = head ? `[${wsName}] ${head}（${meta}）` : `[${wsName}] （${meta}）`
   return { summary, tools, first, last, topics: topicFragments(s.userMsgs) }
 }
 
@@ -136,9 +162,13 @@ export function importDsh({ targetFile, root = DEFAULT_DSH_DIR, workspace = null
   const files = listSessions({ root, workspace, limit })
   if (!fs.existsSync(targetFile)) ElysStore.create(targetFile).close()   // 目标不存在就建
   const st = ElysStore.open(targetFile)
+  const allRecs = st.readAll()
   const existing = new Set(
-    st.readAll().filter((r) => r.cls === 'note' && String(r.id || '').startsWith('sem-dsh-')).map((r) => r.id),
+    allRecs.filter((r) => r.cls === 'note' && String(r.id || '').startsWith('sem-dsh-')).map((r) => r.id),
   )
+  const existingTexts = allRecs
+    .filter((r) => r.cls === 'note' && String(r.id || '').startsWith('sem-'))
+    .map((r) => String(r.val || ''))
 
   const stats = { scanned: 0, imported: 0, skipped: 0, tooBig: 0, records: 0, workspaces: {} }
   for (const f of files) {
@@ -156,25 +186,30 @@ export function importDsh({ targetFile, root = DEFAULT_DSH_DIR, workspace = null
     if (existing.has(semId)) { stats.skipped++; continue }
 
     const sum = summarizeSession(s)
-    if (!stripSensitive(sum.summary)) { stats.skipped++; continue }
+    const semSummary = clip(stripSensitive(sum.summary), 600)
+    if (!semSummary) { stats.skipped++; continue }
     const entId = `dsh:${h}`
     if (!dry) {
       st.append({ cls: 'ent', id: entId, kind: 'project', name: clip(s.cwd || f.workspace, 60) }, { validate: true })
       st.append({
         cls: 'note', id: semId, role: 'assistant', 'about.1': entId, 'from.1': 1,
-        val: clip(stripSensitive(sum.summary), 600),
+        val: semSummary,
       }, { validate: true })
+      existingTexts.push(semSummary)
       stats.records += 2
 
-      // 话题片段：每条独立可召回（会话摘要只说明"规模"，片段才说明"聊了什么"）
+      // 话题片段：质量门 + 跨会话去重，避免噪声挤掉高价值记忆
       for (const [i, topic] of sum.topics.entries()) {
         const tid = `${semId}-t${i + 1}`
-        if (existing.has(tid)) continue
+        const tval = clip(stripSensitive(topic), 200)
+        if (!tval || existing.has(tid)) continue
+        if (existingTexts.some((old) => jaccard(old, tval) > 0.6)) continue
         st.append({
           cls: 'note', id: tid, role: 'user', 'about.1': entId, 'from.1': 1,
-          val: clip(stripSensitive(topic), 200),
+          val: tval,
         }, { validate: true })
         existing.add(tid)
+        existingTexts.push(tval)
         stats.records += 1
       }
     }
