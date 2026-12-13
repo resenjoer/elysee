@@ -29,6 +29,7 @@ const SYS_INJECTED = [
   /^Agent\s+[0-9a-f-]{8,}\s+sent a message:/i,
   /^(Additional\s+)?Instructions from:/i,
   /^<(system-reminder|turn_aborted|environment_context)/i,
+  /^background job\s+/i,
 ]
 
 export function isSystemInjected(text) {
@@ -122,7 +123,7 @@ export function summarizeSession(s) {
   const first = s.userMsgs[0] || ''
   const last = s.asstMsgs[s.asstMsgs.length - 1] || ''
   const wsName = String(s.cwd || '').split(/[\\/]/).filter(Boolean).pop() || 'session'
-  const head = [first ? `首问：${clip(first, 120)}` : '', last ? `末答：${clip(last, 180)}` : ''].filter(Boolean).join('；')
+  const head = last ? `末答：${clip(last, 220)}` : ''
   const meta = `${s.userMsgs.length} 问，工具 ${tools}${s.errors ? `，失败 ${s.errors}` : ''}`
   const summary = head ? `[${wsName}] ${head}（${meta}）` : `[${wsName}] （${meta}）`
   return { summary, tools, first, last, topics: topicFragments(s.userMsgs) }

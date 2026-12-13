@@ -142,6 +142,34 @@ console.log('\n[10] 用户句/AI句分层与权重：用户提问碎片 > 手写
   st2.close()
 }
 
+console.log('\n[11] 中文滑窗去重叠、虚词过滤与 IDF 区分度\n')
+{
+  const st3 = ElysStore.create(DIR + '/overlap.elys')
+  st3.append({ cls: 'msg', id: 't1', role: 'user' })
+  // 旧记录多词命中 vs 新记录单次命中，检验去重叠 + IDF 胜过单纯 recency
+  st3.append({ cls: 'note', id: 'sem-u-old', role: 'user', 'from.1': 1, val: '建立ppt处理的流水线，放在文本文件夹里' })
+  st3.append({ cls: 'note', id: 'sem-u-new', role: 'user', 'from.1': 1, val: '查找密教信使的文件夹' })
+  st3.append({ cls: 'note', id: 'sem-u-today', role: 'user', 'from.1': 1, val: '今天测试通过' })
+  st3.append({ cls: 'note', id: 'sem-u-prob-a', role: 'user', 'from.1': 1, val: '寻找办法解决落地难的问题' })
+  st3.append({ cls: 'note', id: 'sem-u-prob-b', role: 'user', 'from.1': 1, val: '不是预置的问题' })
+  const idx3 = buildIndex(st3.readAll(), { file: DIR + '/overlap.elys' })
+
+  const r1 = recall('PPT流水线 文本文件夹', { index: idx3, maxItems: 10 })
+  const oldHit = r1.find((x) => x.id === 'sem-u-old')
+  const newHit = r1.find((x) => x.id === 'sem-u-new')
+  ok('多关键词旧记录显著高于仅撞单文件夹的新记录', Boolean(oldHit && newHit) && oldHit.score > newHit.score, JSON.stringify(r1.map((x) => [x.id, x.score, x.why])))
+
+  const r2 = recall('今天晚饭吃啥好呢xyz', { index: idx3, maxItems: 10 })
+  const todayX = r2.find((x) => x.id === 'sem-u-today' && x.why === 'X')
+  ok('高频虚词「今天」不触发文本命中', !todayX, JSON.stringify(r2.map((x) => [x.id, x.why])))
+
+  const r3 = recall('怎么解决落地难的问题', { index: idx3, maxItems: 10 })
+  const probA = r3.find((x) => x.id === 'sem-u-prob-a')
+  const probBX = r3.find((x) => x.id === 'sem-u-prob-b' && x.why === 'X')
+  ok('落地难主记录排第一且助词粘连记录不触发 X 命中', r3[0]?.id === 'sem-u-prob-a' && !probBX && Boolean(probA), JSON.stringify(r3.map((x) => [x.id, x.score, x.why])))
+  st3.close()
+}
+
 st.close()
 console.log(`\n结果：通过 ${pass} / 失败 ${fail}`)
 process.exit(fail ? 1 : 0)

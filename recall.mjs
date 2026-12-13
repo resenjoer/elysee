@@ -60,14 +60,31 @@ export function buildIndex(records, { file = '' } = {}) {
   return { file, byEntity, byAlias, rels, sems, byWord, version: records.length ? records.at(-1).seq : 0 }
 }
 
-/** 中文友好切词：2-4 字滑窗 + 英文/数字整词 */
+const CJK_PARTICLES = /[的了着过吗呢吧呀啊哦嗯嘛]/g
+const CJK_STOPWORDS = new Set([
+  '今天', '昨天', '明天', '现在', '刚才', '之前', '以后', '时候',
+  '什么', '怎么', '怎样', '为什么', '哪里', '哪个', '哪些', '多少',
+  '这个', '那个', '这些', '那些', '这里', '那里', '这边', '那边',
+  '一个', '一些', '一下', '一起', '一直', '已经', '正在', '还是',
+  '可以', '能够', '应该', '需要', '必须', '没有', '不是', '就是',
+  '或者', '但是', '不过', '因为', '所以', '如果', '然后', '而且',
+  '非常', '比较', '其实', '确实', '大概', '可能', '自己', '我们',
+  '你们', '他们', '大家', '东西', '事情', '问题', '地方', '方面',
+  '办法', '情况', '内容', '进行', '使用', '通过', '关于', '以及',
+  '是否', '的话', '这样', '那样', '这么', '那么', '有点', '还有',
+])
+
+/** 中文友好切词：断开常见助词后切 2-4 字滑窗 + 过滤高频虚词 + 英文/数字整词 */
 function words(s) {
   const out = new Set()
   for (const m of s.matchAll(/[A-Za-z][A-Za-z0-9_.-]{1,}/g)) out.add(m[0].toLowerCase())
-  const cjk = s.replace(/[^\u4e00-\u9fa5]/g, ' ')
+  const cjk = s.replace(CJK_PARTICLES, ' ').replace(/[^\u4e00-\u9fa5]/g, ' ')
   for (const seg of cjk.split(/\s+/)) {
     for (let n = 2; n <= 4; n++) {
-      for (let i = 0; i + n <= seg.length; i++) out.add(seg.slice(i, i + n))
+      for (let i = 0; i + n <= seg.length; i++) {
+        const w = seg.slice(i, i + n)
+        if (!CJK_STOPWORDS.has(w)) out.add(w)
+      }
     }
   }
   return out
@@ -122,11 +139,59 @@ function lineRecent(index) {
 
 function lineText(query, index) {
   const q = words(query)
-  const score = new Map()
+  const matched = new Map()
   for (const w of q) {
-    for (const seq of index.byWord.get(w) || []) score.set(seq, (score.get(seq) || 0) + 1)
+    for (const seq of index.byWord.get(w) || []) {
+      if (!matched.has(seq)) matched.set(seq, new Set())
+      matched.get(seq).add(w)
+    }
   }
-  return [...score.entries()].map(([seq, n]) => ({ seq, why: 'X', hits: n }))
+
+  const totalDocs = Math.max(index.sems.length, 1)
+  const maxIdf = Math.log(1 + (totalDocs + 1) / 2)
+  const normIdf = (w) => {
+    const df = (index.byWord.get(w) || []).length
+    return Math.log(1 + (totalDocs + 1) / (df + 1)) / maxIdf
+  }
+  const qLow = String(query || '').toLowerCase()
+
+  const out = []
+  for (const [seq, hitWords] of matched) {
+    const spans = []
+    for (const w of hitWords) {
+      const idx = qLow.indexOf(w)
+      if (idx >= 0) {
+        spans.push({
+          start: idx,
+          end: idx + w.length,
+          idf: normIdf(w),
+          isCjk: /[\u4e00-\u9fa5]/.test(w),
+        })
+      }
+    }
+    spans.sort((a, b) => a.start - b.start || b.end - a.end)
+    const merged = []
+    for (const cur of spans) {
+      const prev = merged.at(-1)
+      if (prev && cur.start < prev.end) {
+        prev.end = Math.max(prev.end, cur.end)
+        prev.idf = Math.max(prev.idf, cur.idf)
+        prev.isCjk = prev.isCjk || cur.isCjk
+      } else {
+        merged.push({ ...cur })
+      }
+    }
+    let effectiveHits = 0
+    for (const span of merged) {
+      if (span.isCjk) {
+        effectiveHits += span.idf * Math.min(1 + Math.max(0, (span.end - span.start) - 2) * 0.2, 2.0)
+      } else {
+        effectiveHits += span.idf
+      }
+    }
+    if (effectiveHits > 0) out.push({ seq, why: 'X', hits: Number(effectiveHits.toFixed(3)) })
+  }
+  return out
 }
 
 /* ---------- 合并打分 ---------- */
@@ -185,9 +250,9 @@ export function recall(query, { index, budgetTokens = DEFAULT_BUDGET, maxItems =
     if (layer !== 'all' && sem.layer !== layer) continue
     const recency = seq / maxSeq                    // 0..1
     const relW = h.weight || 0
-    const textBonus = Math.min((h.hits || 0) * 0.4, 1.2)
+    const textBonus = Math.min((h.hits || 0) * 0.5, 1.8)
     const tier = sourceTierWeight(sem.id, sem.role)
-    const score = ((h.base || 1) + 0.5 * recency + 0.3 * relW + textBonus) * tier
+    const score = ((h.base || 1) + 0.15 * recency + 0.3 * relW + textBonus) * tier
     items.push({
       kind: 'sem',
       id: sem.id,

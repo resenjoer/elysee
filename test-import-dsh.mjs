@@ -50,7 +50,7 @@ console.log('\n[2] 解析与摘要\n')
   ok('统计到工具', s.tools.read_file === 1, JSON.stringify(s.tools))
   ok('统计到失败', s.errors === 1, String(s.errors))
   const sum = summarizeSession(s)
-  ok('摘要含首问', sum.summary.includes('首问'), sum.summary.slice(0, 60))
+  ok('AI 摘要不再复读首问', !sum.summary.includes('首问') && sum.first.includes('账本的追加写入'), sum.summary.slice(0, 60))
   ok('摘要含末答', sum.summary.includes('末答'), sum.summary.slice(0, 60))
 }
 
@@ -104,11 +104,13 @@ console.log('\n[4] 质量门：过滤 DSH 系统注入与高相似片段\n')
     JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'Current runtime context. This snapshot supersedes earlier runtime-context snapshots.' }] } }),
     JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'Time sampled while preparing turn 1, step 1: 2026-10-21T11:54:06+08:00[Asia/Shanghai]' }] } }),
     JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'Agent 77874ad6-0580-452e-b267-ceac272e65c2 sent a message: 内部消息' }] } }),
+    JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'background job pwsh-12 (pwsh: python tests\\test_chunked.py) finished [status: completed, exit code: 1]. Read' }] } }),
     JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '请帮我检查账本里的视图投影和四线召回打分是否存在缺陷。' }] } }),
     JSON.stringify({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '帮我检查账本里的视图投影和四线召回打分是否存在问题并修掉。' }] } }),
     JSON.stringify({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已完成四线召回分层权重修复。' }] } } }),
   ]
   ok('识别系统注入样本', isSystemInjected('The approval policy changed from "ask" to "never"'))
+  ok('识别后台任务回执', isSystemInjected('background job pwsh-12 (pwsh: echo hi) finished [status: completed, exit code: 0].'))
   ok('真实人类提问不被误拦', !isSystemInjected('请帮我检查账本里的视图投影和四线召回打分是否存在缺陷。'))
   const s = parseSession(lines.join('\n'))
   ok('系统注入全部滤除，仅剩 2 条真实提问', s.userMsgs.length === 2, String(s.userMsgs.length))
@@ -116,7 +118,8 @@ console.log('\n[4] 质量门：过滤 DSH 系统注入与高相似片段\n')
   const topics = topicFragments(s.userMsgs)
   ok('高度相似片段只留 1 条', topics.length === 1, JSON.stringify(topics))
   const sum = summarizeSession(s)
-  ok('摘要含真实首问而非系统模板', sum.summary.includes('请帮我检查') && !sum.summary.includes('approval policy'), sum.summary)
+  ok('AI 摘要含末答且不含首问与系统模板', sum.summary.includes('已完成四线召回分层权重修复') && !sum.summary.includes('首问') && !sum.summary.includes('approval policy') && !sum.summary.includes('background job'), sum.summary)
+  ok('用户主题碎片保留首问', topics[0].includes('请帮我检查'), topics[0])
 }
 
 console.log(`\n结果：通过 ${pass} / 失败 ${fail}`)
