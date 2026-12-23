@@ -209,4 +209,22 @@ export function createTooling(ctx) {
   return { execTool, recordTool, runBatch }
 }
 
-export default { installArtifactReader, createTooling }
+/**
+ * 调一次模型：有 onEvent 且 adapter 支持流式则走 completeStream（透传增量）。
+ * tools 参数 schema 必须透传（曾缺失）。
+ */
+export async function callModel({ model, messages, tools, signal, onEvent }) {
+  const defs = Object.entries(tools).map(([name, t]) => ({
+    name, effects: t.effects || 'readonly', description: t.description || '',
+    parameters: t.parameters || { type: 'object', properties: {} },
+  }))
+  if (onEvent && typeof model.completeStream === 'function') {
+    return await model.completeStream({
+      messages, tools: defs, signal,
+      onDelta: (text) => onEvent({ type: 'delta', text }),
+    })
+  }
+  return await model.complete({ messages, tools: defs, signal })
+}
+
+export default { installArtifactReader, createTooling, callModel }

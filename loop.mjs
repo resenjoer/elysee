@@ -12,7 +12,7 @@ import { listRules, renderRulesBlock } from './rules.mjs'
 import { renderPrompt } from './prompt.mjs'
 import { classifyResult, SESSION_EVENTS } from './reminders.mjs'
 import { renderProfileBlock } from './profile.mjs'
-import { installArtifactReader, createTooling } from './loop-tools.mjs'
+import { installArtifactReader, createTooling, callModel } from './loop-tools.mjs'
 import { nextStopReason, isLastStep, makeAnnotators, sessionStartChecks, endTurnAnnotations, turnEndRecord } from './loop-budget.mjs'
 import { visible } from './branch.mjs'
 
@@ -185,21 +185,12 @@ export class Loop {
         const messages = this.buildMessages(turnId, userText)
         let out
         try {
-          out = await this.#model.complete({
-            messages,
-            tools: Object.entries(this.#tools).map(([name, t]) => ({
-              name,
-              effects: t.effects || 'readonly',
-              description: t.description || '',
-              parameters: t.parameters || { type: 'object', properties: {} },
-            })),
-            signal,
-          })
+          out = await callModel({ model: this.#model, messages, tools: this.#tools, signal, onEvent: emit })
         } catch (e) {
           written.push(this.#append({
             cls: 'ev', id: 'model-err-' + steps, kind: 'limit', src: 'model', detail: String(e.message || e),
           }, { validate: true }))
-          stopReason = 'model_error'
+          stopReason = signal?.aborted ? 'aborted' : 'model_error'
           break
         }
 

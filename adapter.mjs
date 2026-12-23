@@ -111,6 +111,93 @@ export class OpenAICompatAdapter {
     throw lastErr
   }
 
+  /**
+   * 流式补全（OpenAI 兼容 SSE）。
+   * 增量文本通过 onDelta(text) 回调；tool_calls 按 index 拼接后一次返回。
+   * 原 complete() 完全不变。
+   */
+  async completeStream({ messages, tools = [], signal, maxTokens, onDelta } = {}) {
+    const limit = Number(maxTokens ?? this.#maxTokens ?? 4096)
+    const body = {
+      model: this.#model,
+      messages: messages.map((m) => ({
+        role: m.role === 'tool' ? 'user' : m.role,
+        content: m.content ?? m.text ?? '',
+      })),
+      temperature: 0,
+      max_tokens: limit,
+      stream: true,
+      stream_options: { include_usage: true },
+    }
+    if (tools.length) {
+      body.tools = tools.map((t) => ({
+        type: 'function',
+        function: { name: t.name, description: t.description || '', parameters: t.parameters || { type: 'object', properties: {} } },
+      }))
+      body.tool_choice = 'auto'
+    }
+
+    const t0 = Date.now()
+    const res = await this.#fetch(`${this.#baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${this.#key}`, accept: 'text/event-stream' },
+      body: JSON.stringify(body),
+      signal: signal || AbortSignal.timeout(this.#timeoutMs),
+    })
+    if (!res.ok) {
+      const err = new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+      err.status = res.status
+      throw err
+    }
+
+    const decoder = new TextDecoder()
+    let buf = ''
+    let text = ''
+    const calls = new Map()          // index → {id, name, arguments}
+    let usage = {}
+    let finishReason = null
+
+    const handle = (data) => {
+      if (data === '[DONE]') return
+      let j
+      try { j = JSON.parse(data) } catch { return }
+      if (j.usage) usage = j.usage
+      const ch = j.choices?.[0]
+      if (!ch) return
+      if (ch.finish_reason) finishReason = ch.finish_reason
+      const d = ch.delta || {}
+      if (typeof d.content === 'string' && d.content) {
+        text += d.content
+        if (onDelta) { try { onDelta(d.content) } catch { /* 回调异常不影响流 */ } }
+      }
+      for (const tc of d.tool_calls || []) {
+        const i = tc.index ?? 0
+        const cur = calls.get(i) || { id: '', name: '', arguments: '' }
+        if (tc.id) cur.id = tc.id
+        if (tc.function?.name) cur.name += tc.function.name
+        if (tc.function?.arguments) cur.arguments += tc.function.arguments
+        calls.set(i, cur)
+      }
+    }
+
+    for await (const chunk of res.body) {
+      buf += decoder.decode(chunk, { stream: true })
+      let idx
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim()
+        buf = buf.slice(idx + 1)
+        if (!line.startsWith('data:')) continue
+        handle(line.slice(5).trim())
+      }
+    }
+    if (buf.trim().startsWith('data:')) handle(buf.trim().slice(5).trim())
+
+    const toolCalls = [...calls.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => ({
+      id: c.id || undefined, name: c.name, arguments: safeJson(c.arguments || '{}'),
+    }))
+    return { text: text || null, toolCalls, usage, latencyMs: Date.now() - t0, finishReason }
+  }
+
   async #once(body, signal) {
     const t0 = Date.now()
     const res = await this.#fetch(`${this.#baseUrl}/chat/completions`, {
