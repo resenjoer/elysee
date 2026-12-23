@@ -646,3 +646,42 @@ PRINCIPLES §6.4 无墙自检 → ✅ 无输出
 ### 里程碑状态
 - 全量测试 `node test-all.mjs`：**608 项通过 / 0 失败**（`portability-lint.mjs` 与 `PRINCIPLES §6.4` 均通过）。
 - **后端至此正式封盘**，暂停新增机制与抽象拍板（`C1–C4` / `B8` 冻结），全面转入 **C5 前端 UI 开发**，先交付可日常对话使用的界面。
+
+---
+
+## 十九、后端大重整（2026-12-23）：D4 拆瘦 + D1 流式 + D2 MCP + Web 网关
+
+### 交付清单
+
+| Phase | 内容 | 结果 |
+|---|---|---|
+| **P1 / D4** | 拆 `loop.mjs` 589 → **289 行** | `loop-tools.mjs`（工具/闸门/art/read_artifact）+ `loop-budget.mjs`（停止判定/附言/回合检查）+ `callModel` |
+| **P1.3** | `runTurn(text, { onEvent, signal, branch })` | 事件 `step / tool_call / tool_ret / turn_end`；branch 自动打 `br` 并过滤可见性 |
+| **P2 / D1** | 流式 | `adapter.completeStream`（SSE 增量 + tool_calls 按 index 拼接 + usage）；`signal.aborted` → `stopReason=aborted` |
+| **P3 / D2** | MCP 客户端 | `mcp-client.mjs`：initialize / tools/list / tools/call，单次超时 + 退出清理；`mcpToolsToElysee` 经 `port.mjs` 的 tools 面挂载 |
+| **P4** | Web 网关 | 修串答 bug（`x.in === turnId`）；`/api/turn/stream`（SSE）；`/api/turn/abort`；`/api/ledgers`、`/api/rules`、`/api/profile`、`/api/branches`、`/api/branches/fork`、`/api/consolidate`；`adapterFactory` 可注入 |
+
+### 新增测试
+
+| 文件 | 项数 |
+|---|---|
+| `test-stream.mjs` | 20 |
+| `test-mcp-client.mjs` | 16 |
+| `test-web.mjs` | 28 |
+
+**全量：613 → 677 项通过 / 0 失败**
+
+### 校验
+
+```
+npm test                → 677 通过 / 0 失败
+npm run lint:portable   → ✅ 0 违规
+§6.4 无墙自检           → ✅ 无输出
+git status              → 干净（mcp/ 未跟踪，未触碰）
+```
+
+### 纪律确认
+
+- 0 第三方依赖（仅 Node 标准库）
+- 未改 `mcp/`、未重做 `ui/`
+- 测试全部本地 mock（端口 0 / 假子进程），未调真实 API、未跑 bench
