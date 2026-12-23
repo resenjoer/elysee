@@ -136,6 +136,7 @@ async function runTests() {
     clientInfo: { name: 'test-mcp', version: '1.0.0' },
   });
   assert.equal(initialized.serverInfo.name, 'elysee-memory');
+  assert.equal(initialized.serverInfo.version, '2.2.0');
   notify('notifications/initialized');
 
   const pong = await request('ping', {});
@@ -419,6 +420,64 @@ async function runTests() {
   const index3 = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
   assert.equal(index3.sessions.conv_beta, undefined);
   console.error('PASS 6/7 session index');
+
+  // ---- 6.5/7: v2.2 newest_first + title cleanup ----
+  const gammaLines = [];
+  for (let i = 0; i < 12; i += 1) {
+    const marker = i === 1 || i === 11 ? 'needle' : 'filler';
+    gammaLines.push(
+      jsonLine({
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        content: `${marker} ${'x'.repeat(180)} step-${i}`,
+        step_index: i,
+        created_at: `2026-12-02T10:${String(i).padStart(2, '0')}:00Z`,
+      }),
+    );
+  }
+  writeTranscript('conv_gamma', gammaLines.join(''));
+
+  writeTranscript(
+    'conv_delta',
+    jsonLine({
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      content:
+        '<USER_SETTINGS_CHANGE>the user changed setting Model Selection from A to B</USER_SETTINGS_CHANGE><USER_REQUEST>Delta title here</USER_REQUEST>',
+      step_index: 0,
+      created_at: '2026-12-03T10:00:00Z',
+    }),
+  );
+
+  const gammaNewest = await callOk({
+    action: 'session_slice',
+    conv_id: 'conv_gamma',
+    keywords: ['needle'],
+    radius: 0,
+    max_chars: 300,
+  });
+  const newestSeqs = [...gammaNewest.matchAll(/#(\d+)\b/g)].map((m) => Number(m[1]));
+  assert.ok(newestSeqs.length > 0, 'newest_first 应给出命中');
+  assert.equal(newestSeqs[0], 11, `newest_first 应优先最新命中，实际 ${JSON.stringify(newestSeqs)}`);
+  assert.ok(!newestSeqs.includes(1), 'newest_first 预算不足时不应保留旧命中');
+
+  const gammaOldest = await callOk({
+    action: 'session_slice',
+    conv_id: 'conv_gamma',
+    keywords: ['needle'],
+    radius: 0,
+    max_chars: 300,
+    newest_first: false,
+  });
+  const oldestSeqs = [...gammaOldest.matchAll(/#(\d+)\b/g)].map((m) => Number(m[1]));
+  assert.equal(oldestSeqs[0], 1, `newest_first=false 应从旧命中开始，实际 ${JSON.stringify(oldestSeqs)}`);
+
+  const listAfter = await callOk({ action: 'session_list', limit: 20 });
+  const deltaLine = listAfter.split('\n').find((l) => l.startsWith('conv_delta'));
+  assert.ok(deltaLine, 'session_list 应含 conv_delta');
+  assert.ok(deltaLine.includes('Delta title here'), `标题应保留正文: ${deltaLine}`);
+  assert.ok(!deltaLine.includes('USER_SETTINGS_CHANGE'), `标题不应含设置变更: ${deltaLine}`);
+  console.error('PASS 6.5/7 newest_first + title cleanup');
 
   child.stdin.end();
   const exit = await closed;

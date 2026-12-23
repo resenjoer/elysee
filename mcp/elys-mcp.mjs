@@ -115,6 +115,10 @@ const TOOL_DEF = {
         pattern: '^[a-zA-Z0-9_-]{4,64}$',
         description: 'session_slice：可选，限定只查某一场会话',
       },
+      newest_first: {
+        type: 'boolean',
+        description: 'session_slice：优先保留最新命中（默认 true）',
+      },
     },
     required: ['action'],
     additionalProperties: false,
@@ -425,6 +429,7 @@ function rollbackAction(ns) {
 
 function cleanUserContent(content) {
   return content
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
     .replace(/<\/?USER_REQUEST>/g, '')
     .trim();
@@ -730,6 +735,18 @@ function oneLine(value) {
   return String(value).replace(/[\r\n]+/g, ' ');
 }
 
+/** 会话标题清理：剥掉 <USER_SETTINGS_CHANGE> 区块与多余空白 */
+function cleanTitle(value) {
+  return oneLine(
+    String(value)
+      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, ' ')
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, ' ')
+      .replace(/<[^>]+>/g, ' '),
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function sessionListAction(args) {
   let limit = args.limit === undefined ? DEFAULT_SESSION_LIMIT : args.limit;
   if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1) {
@@ -746,8 +763,8 @@ function sessionListAction(args) {
 
   const lines = sessions.map(([convId, entry]) => {
     const updated = typeof entry.updated_at === 'string' ? entry.updated_at : '';
-    const title = typeof entry.title === 'string' ? entry.title : '';
-    return `${convId} | ${updated} | turns=${entry.turns.length} | ${oneLine(title)}`;
+    const title = cleanTitle(typeof entry.title === 'string' ? entry.title : '');
+    return `${convId} | ${updated} | turns=${entry.turns.length} | ${title}`;
   });
 
   let out = '';
@@ -775,6 +792,7 @@ function sessionSliceAction(args) {
     throw new Error('keywords 必须是 1~5 个非空字符串');
   }
   const keywords = rawKeywords.map((k) => k.toLowerCase());
+  const newestFirst = args.newest_first !== false;
 
   let radius = args.radius === undefined ? DEFAULT_SESSION_RADIUS : args.radius;
   if (typeof radius !== 'number' || !Number.isInteger(radius) || radius < 0) {
@@ -833,10 +851,31 @@ function sessionSliceAction(args) {
     if (hits.length === 0) continue;
 
     const selected = new Array(turns.length).fill(false);
-    for (const hit of hits) {
-      const start = Math.max(0, hit - radius);
-      const end = Math.min(turns.length - 1, hit + radius);
-      for (let i = start; i <= end; i++) selected[i] = true;
+    if (newestFirst) {
+      // newest_first：从最新命中往前挑，装不下就停（解决 800+ 轮被旧内容占满）
+      let budget = maxChars;
+      let picked = 0;
+      const orderedHits = [...hits].reverse();
+      for (const hit of orderedHits) {
+        const start = Math.max(0, hit - radius);
+        const end = Math.min(turns.length - 1, hit + radius);
+        let cost = 0;
+        for (let i = start; i <= end; i += 1) {
+          if (!selected[i]) cost += turns[i].text.length + 16;
+        }
+        if (picked > 0 && cost > budget) break;
+        for (let i = start; i <= end; i += 1) {
+          if (!selected[i]) { selected[i] = true; picked += 1; }
+        }
+        budget -= cost;
+        if (budget <= 0) break;
+      }
+    } else {
+      for (const hit of hits) {
+        const start = Math.max(0, hit - radius);
+        const end = Math.min(turns.length - 1, hit + radius);
+        for (let i = start; i <= end; i++) selected[i] = true;
+      }
     }
 
     const updated = typeof entry.updated_at === 'string' ? entry.updated_at : '';
@@ -955,7 +994,7 @@ function handleMessage(msg) {
           result: {
             protocolVersion,
             capabilities: { tools: {} },
-            serverInfo: { name: 'elysee-memory', version: '2.1.0' },
+            serverInfo: { name: 'elysee-memory', version: '2.2.0' },
           },
         });
         break;
