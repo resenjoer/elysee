@@ -81,15 +81,21 @@ console.log('\n[6] 注入顺序：规则在最前\n')
   addRule(st2, { id: 'r1', val: '必须在回答前先确认时间', scope: 'global' })
   st2.append({ cls: 'note', id: 'sem-2', role: 'assistant', val: '语义节点：某结论', 'from.1': 1 })
   st2.append({ cls: 'msg', id: 't3', role: 'user' })
+  st2.append({ cls: 'note', in: 't3', role: 'user', val: '当前用户提问' })
   const loop = new Loop({ store: st2, model: { complete: async () => ({ text: 'ok' }) }, tools: {}, artifactDir: DIR + '/a' })
   const msgs = loop.buildMessages('t3', '随便问')
-  const content = msgs[0].content
-  const iRule = content.indexOf('【规则】')
-  const iRecall = content.indexOf('【已知结论】')
-  const iRecent = content.indexOf('【近期上下文】')
-  ok('规则在最前', iRule >= 0 && iRule < iRecent, `rule@${iRule} recent@${iRecent}`)
+  const sysContent = msgs[0].content
+  const allText = msgs.map((m) => m.content || '').join('\n')
+  const iRule = allText.indexOf('【规则】')
+  const iRecall = allText.indexOf('【已知结论】')
+  const iUser = allText.indexOf('当前用户提问')
+  ok('规则在 system 且在用户消息之前', msgs[0].role === 'system' && sysContent.includes('【规则】') && iRule >= 0 && iRule < iUser, `rule@${iRule} user@${iUser}`)
   ok('召回在规则之后', iRecall === -1 || iRule < iRecall, `rule@${iRule} recall@${iRecall}`)
-  ok('近期上下文在最后', iRecent > iRule)
+
+  const loopProse = new Loop({ store: st2, model: { complete: async () => ({ text: 'ok' }) }, tools: {}, artifactDir: DIR + '/a', budget: { projectionFormat: 'prose' } })
+  const proseMsgs = loopProse.buildMessages('t3', '随便问')
+  const pContent = proseMsgs[0].content
+  ok('prose 模式规则在近期上下文之前', proseMsgs.length === 1 && pContent.indexOf('【近期上下文】') > pContent.indexOf('【规则】'))
   st2.close()
 }
 

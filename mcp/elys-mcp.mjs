@@ -3,9 +3,12 @@
 // Zero third-party dependencies; stdout is reserved for JSON-RPC.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { ElysStore } from '../store.mjs';
+import { openRagIndex } from './rag-index.mjs';
+import { COLLECTION_RE } from './rag-corpus.mjs';
 
 const TOOL_NAME = 'elys_memory';
 const NS_RE = /^[a-zA-Z0-9_-]{1,32}$/;
@@ -15,16 +18,15 @@ const MAX_SLICE_CHARS = 6000;
 const DEFAULT_SLICE_CHARS = 4000;
 const DEFAULT_RADIUS = 3;
 const MAX_BACKUPS = 20;
-const NOTE_PREFIX_RE = /^\[(fact|note)\|ts=(\d+)\|tags=([^\]]*)\] ?([\s\S]*)$/;
+const RAG_SEARCH_LIMIT = 60;
 
 const BASE_DIR = process.env.ELYS_MCP_DIR
   ? path.resolve(process.env.ELYS_MCP_DIR)
   : path.join(import.meta.dirname, 'ledgers');
 const HISTORY_DIR = path.join(BASE_DIR, 'state-history');
-const SESSION_INDEX_FILE = path.join(BASE_DIR, 'sessions-index.json');
 const SESSION_ROOT = process.env.ELYS_SESSION_ROOT
   ? path.resolve(process.env.ELYS_SESSION_ROOT)
-  : 'C:\\Users\\18020\\.gemini\\antigravity\\brain';
+  : path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
 const CONV_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
 const DEFAULT_SESSION_RADIUS = 2;
 const SESSION_TURN_MAX_CHARS = 800;
@@ -32,6 +34,12 @@ const DEFAULT_SESSION_LIMIT = 20;
 const MAX_SESSION_LIMIT = 50;
 const MAX_SESSION_LIST_CHARS = 3000;
 const MAX_SESSION_SLICE_SESSIONS = 3;
+const DEFAULT_CORPUS_RADIUS = 1;
+const DEFAULT_CORPUS_MAX_DOCS = 5;
+const MAX_CORPUS_MAX_DOCS = 10;
+const CORPUS_CONFIG = process.env.ELYS_CORPUS_CONFIG
+  ? path.resolve(process.env.ELYS_CORPUS_CONFIG)
+  : undefined;
 
 const recordsCache = new Map();
 let tmpCounter = 0;
@@ -39,7 +47,7 @@ let tmpCounter = 0;
 const TOOL_DEF = {
   name: TOOL_NAME,
   description:
-    'Elysee 流式记忆库。action=read_state 读取连贯状态与未消化事件；append 追加 fact/note；commit_state 备份并原子更新 state.md；slice 按关键词取前后文、按时间序返回；rollback 回滚到最新状态备份；session_list 列出 Antigravity 历史会话；session_slice 在历史会话中按关键词检索。',
+    'Elysee 流式记忆与本地知识库 RAG。action=read_state 读取连贯状态与未消化事件；append 追加 fact/note；commit_state 备份并原子更新 state.md；slice 按 query 做 BM25+向量混合检索，或用 keywords 字面检索，并取前后文；namespace 可省略或传 * 跨全部账本；rollback 回滚到最新状态备份；session_list 列出 Antigravity 历史会话；session_slice 在历史会话中检索；corpus_list 查看已接入知识库状态；corpus_slice 在外部知识库（如 occult/logic/logic-raw/study）按 query 或 keywords 混合检索并附来源路径；corpus_sync 增量同步知识库文件变更。',
   inputSchema: {
     type: 'object',
     properties: {
@@ -53,13 +61,16 @@ const TOOL_DEF = {
           'rollback',
           'session_list',
           'session_slice',
+          'corpus_list',
+          'corpus_slice',
+          'corpus_sync',
         ],
         description: '要执行的动作',
       },
       namespace: {
         type: 'string',
-        pattern: '^[a-zA-Z0-9_-]{1,32}$',
-        description: '记忆命名空间（read_state/append/commit_state/slice/rollback 必填；session_* 不需要）',
+        pattern: '^(\\*|[a-zA-Z0-9_-]{1,32})$',
+        description: '记忆命名空间（read_state/append/commit_state/rollback 必填；slice 可省略或传 * 跨全部账本；session_* 不需要）',
       },
       text: { type: 'string', description: 'append：要追加的文本' },
       kind: {
@@ -87,18 +98,22 @@ const TOOL_DEF = {
         items: { type: 'string' },
         minItems: 1,
         maxItems: 5,
-        description: 'slice / session_slice：1~5 个关键词（不区分大小写子串匹配）',
+        description: 'slice / session_slice / corpus_slice：1~5 个字面关键词（不区分大小写；可与 query 并用）',
+      },
+      query: {
+        type: 'string',
+        description: 'slice / session_slice / corpus_slice：自然语言查询（与 keywords 至少提供一个；走 BM25+向量混合召回）',
       },
       radius: {
         type: 'number',
         minimum: 0,
-        description: 'slice（默认 3）/ session_slice（默认 2）：命中前后各带几条',
+        description: 'slice（默认 3）/ session_slice（默认 2）/ corpus_slice（默认 1）：命中前后各带几条或几块',
       },
       max_chars: {
         type: 'number',
         minimum: 1,
         maximum: MAX_SLICE_CHARS,
-        description: 'slice / session_slice：输出字符上限，默认 4000，最大 6000',
+        description: 'slice / session_slice / corpus_slice：输出字符上限，默认 4000，最大 6000',
       },
       only_fact: {
         type: 'boolean',
@@ -118,6 +133,25 @@ const TOOL_DEF = {
       newest_first: {
         type: 'boolean',
         description: 'session_slice：优先保留最新命中（默认 true）',
+      },
+      collection: {
+        type: 'string',
+        pattern: '^(\\*|[a-zA-Z0-9_-]{1,32})$',
+        description: 'corpus_slice / corpus_sync：知识库集合名（省略或传 * 表示全部集合）',
+      },
+      source_key: {
+        type: 'string',
+        description: 'corpus_slice：可选，限定只查某一份文档的 source_key（可由检索结果或 hop-hints 获得）',
+      },
+      max_docs: {
+        type: 'number',
+        minimum: 1,
+        maximum: MAX_CORPUS_MAX_DOCS,
+        description: 'corpus_slice：最多返回多少份文档的命中片段，默认 5，上限 10',
+      },
+      backfill: {
+        type: 'boolean',
+        description: 'corpus_sync：同步后是否顺带补算小批量向量（默认 false，全量请运行离线 rag-backfill.mjs）',
       },
     },
     required: ['action'],
@@ -182,25 +216,6 @@ function recordText(rec) {
   return JSON.stringify(rec);
 }
 
-function parseNoteRecord(rec) {
-  if (typeof rec.val !== 'string') return null;
-  const m = rec.val.match(NOTE_PREFIX_RE);
-  if (m) {
-    return {
-      kind: m[1],
-      ts: Number(m[2]),
-      tags: m[3] ? m[3].split(',').filter(Boolean) : [],
-      text: m[4],
-    };
-  }
-  return {
-    kind: rec.role === 'assistant' ? 'note' : 'fact',
-    ts: null,
-    tags: [],
-    text: rec.val,
-  };
-}
-
 function normalizeTags(tags) {
   if (tags === undefined) return [];
   if (!Array.isArray(tags) || tags.some((t) => typeof t !== 'string')) {
@@ -238,7 +253,7 @@ function readStateAction(ns) {
   return body + meta;
 }
 
-function appendAction(ns, args) {
+async function appendAction(ns, args) {
   if (typeof args.text !== 'string') throw new Error('text 必须是字符串');
   const kind = args.kind === undefined ? 'fact' : args.kind;
   if (kind !== 'fact' && kind !== 'note') throw new Error('kind 只能是 fact 或 note');
@@ -261,80 +276,19 @@ function appendAction(ns, args) {
     store.close();
   }
   recordsCache.delete(ns);
+
+  try {
+    const rag = openRag();
+    try {
+      await rag.syncLedgers({ only: ns, backfill: true });
+    } finally {
+      rag.close();
+    }
+  } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    console.error(`[elys-mcp] index append ${ns}: ${message}`);
+  }
   return `${ns}#${seq}`;
-}
-
-function sliceAction(ns, args) {
-  const rawKeywords = args.keywords;
-  if (
-    !Array.isArray(rawKeywords) ||
-    rawKeywords.length < 1 ||
-    rawKeywords.length > 5 ||
-    rawKeywords.some((k) => typeof k !== 'string' || k.length === 0)
-  ) {
-    throw new Error('keywords 必须是 1~5 个非空字符串');
-  }
-  const keywords = rawKeywords.map((k) => k.toLowerCase());
-
-  let radius = args.radius === undefined ? DEFAULT_RADIUS : args.radius;
-  if (typeof radius !== 'number' || !Number.isInteger(radius) || radius < 0) {
-    throw new Error('radius 必须是非负整数');
-  }
-
-  let maxChars = args.max_chars === undefined ? DEFAULT_SLICE_CHARS : args.max_chars;
-  if (typeof maxChars !== 'number' || !Number.isFinite(maxChars) || maxChars <= 0) {
-    throw new Error('max_chars 必须是正数');
-  }
-  maxChars = Math.floor(maxChars);
-  if (maxChars > MAX_SLICE_CHARS) maxChars = MAX_SLICE_CHARS;
-
-  const onlyFact = args.only_fact === undefined ? false : args.only_fact;
-  if (typeof onlyFact !== 'boolean') throw new Error('only_fact 必须是布尔值');
-
-  const records = loadRecords(ns).filter((rec) => rec.cls === 'note' && typeof rec.val === 'string');
-  const entries = records
-    .map((rec) => ({ rec, parsed: parseNoteRecord(rec) }))
-    .filter((e) => e.parsed && (!onlyFact || e.parsed.kind === 'fact'))
-    .sort((a, b) => a.rec.seq - b.rec.seq);
-
-  if (entries.length === 0) return '未找到匹配的记录。'.slice(0, maxChars);
-
-  const hits = [];
-  entries.forEach((entry, index) => {
-    const haystack = `${entry.parsed.text} ${entry.parsed.tags.join(' ')}`.toLowerCase();
-    if (keywords.some((keyword) => haystack.includes(keyword))) hits.push(index);
-  });
-  if (hits.length === 0) return '未找到匹配的记录。'.slice(0, maxChars);
-
-  const intervals = [];
-  for (const hit of hits) {
-    const start = Math.max(0, hit - radius);
-    const end = Math.min(entries.length - 1, hit + radius);
-    const last = intervals[intervals.length - 1];
-    if (last && start <= last.end + 1) last.end = Math.max(last.end, end);
-    else intervals.push({ start, end });
-  }
-
-  let out = '';
-  for (let i = 0; i < intervals.length; i++) {
-    if (i > 0) {
-      const separator = '\n---\n';
-      if (out.length + separator.length > maxChars) break;
-      out += separator;
-    }
-    for (let j = intervals[i].start; j <= intervals[i].end; j++) {
-      const line = `#${entries[j].rec.seq} ${entries[j].rec.val}`;
-      const prefix = out.length > 0 && !out.endsWith('\n') ? '\n' : '';
-      if (out.length + prefix.length + line.length <= maxChars) {
-        out += prefix + line;
-      } else {
-        const remaining = maxChars - out.length - prefix.length;
-        if (remaining > 0) out += prefix + line.slice(0, remaining);
-        return out;
-      }
-    }
-  }
-  return out;
 }
 
 function escapeRegExp(value) {
@@ -427,308 +381,41 @@ function rollbackAction(ns) {
   return `restored: ${ns}.state.md\nbackup: ${latest}\ncursor_seq: ${parseCursor(data)}`;
 }
 
-function cleanUserContent(content) {
-  return content
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
-    .replace(/<\/?USER_REQUEST>/g, '')
-    .trim();
-}
+/* ---------- v3：SQLite 混合检索动作 ---------- */
 
-function extractSessionTurn(obj) {
-  if (!obj || typeof obj !== 'object') return null;
-  if (
-    obj.type === 'USER_INPUT' &&
-    obj.source === 'USER_EXPLICIT' &&
-    typeof obj.content === 'string'
-  ) {
-    const text = cleanUserContent(obj.content);
-    if (!text) return null;
-    return { role: 'user', text };
-  }
-  if (
-    obj.type === 'PLANNER_RESPONSE' &&
-    obj.source === 'MODEL' &&
-    typeof obj.content === 'string' &&
-    obj.content.trim().length > 0
-  ) {
-    return { role: 'assistant', text: obj.content.trim() };
-  }
-  return null;
-}
-
-function loadSessionIndex() {
-  if (!fs.existsSync(SESSION_INDEX_FILE)) {
-    return { index: { version: 1, sessions: {} }, changed: false };
-  }
-  try {
-    const raw = JSON.parse(fs.readFileSync(SESSION_INDEX_FILE, 'utf8'));
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error('bad sessions index');
-    }
-    if (!raw.sessions || typeof raw.sessions !== 'object' || Array.isArray(raw.sessions)) {
-      raw.sessions = {};
-      raw.version = 1;
-      return { index: raw, changed: true };
-    }
-    if (raw.version !== 1) {
-      raw.version = 1;
-      return { index: raw, changed: true };
-    }
-    return { index: raw, changed: false };
-  } catch {
-    return { index: { version: 1, sessions: {} }, changed: true };
-  }
-}
-
-function listSessionFiles() {
-  const found = [];
-  let names;
-  try {
-    names = fs.readdirSync(SESSION_ROOT);
-  } catch {
-    return found;
-  }
-  for (const convId of names) {
-    const convDir = path.join(SESSION_ROOT, convId);
-    let dirStat;
-    try {
-      dirStat = fs.statSync(convDir);
-    } catch {
-      continue;
-    }
-    if (!dirStat.isDirectory()) continue;
-    const file = path.join(convDir, '.system_generated', 'logs', 'transcript.jsonl');
-    let stat;
-    try {
-      stat = fs.statSync(file);
-    } catch {
-      continue;
-    }
-    if (!stat.isFile()) continue;
-    found.push({ convId, file, stat });
-  }
-  return found;
-}
-
-function syncOneSession(index, convId, file, listedStat) {
-  const old = index.sessions[convId];
-  if (
-    old &&
-    old.file === file &&
-    old.size === listedStat.size &&
-    old.mtimeMs === listedStat.mtimeMs
-  ) {
-    return false;
-  }
-
-  const fd = fs.openSync(file, 'r');
-  try {
-    const stat = fs.fstatSync(fd);
-    if (old && old.file === file && old.size === stat.size && old.mtimeMs === stat.mtimeMs) {
-      return false;
-    }
-
-    const oldNext = old ? old.nextOffset : undefined;
-    let entry;
-    if (
-      !old ||
-      old.file !== file ||
-      typeof oldNext !== 'number' ||
-      !Number.isFinite(oldNext) ||
-      stat.size < oldNext
-    ) {
-      entry = {
-        file,
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-        nextOffset: 0,
-        title: '',
-        updated_at: '',
-        turns: [],
-      };
-    } else {
-      entry = {
-        file,
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-        nextOffset: oldNext,
-        title: typeof old.title === 'string' ? old.title : '',
-        updated_at: typeof old.updated_at === 'string' ? old.updated_at : '',
-        turns: Array.isArray(old.turns) ? old.turns.slice() : [],
-      };
-    }
-
-    const start = entry.nextOffset;
-    if (stat.size > start) {
-      const length = stat.size - start;
-      const buf = Buffer.alloc(length);
-      let read = 0;
-      while (read < length) {
-        const n = fs.readSync(fd, buf, read, length - read, start + read);
-        if (n <= 0) break;
-        read += n;
-      }
-      const data = buf.subarray(0, read);
-      let pos = 0;
-      let lastGood = start;
-      while (true) {
-        const nl = data.indexOf(0x0a, pos);
-        if (nl === -1) break;
-        const lineLen = nl - pos;
-        const lineStart = start + pos;
-        if (lineLen === 0) {
-          pos = nl + 1;
-          lastGood = start + pos;
-          continue;
-        }
-        const lineText = data.subarray(pos, nl).toString('utf8');
-        if (!lineText.trim()) {
-          pos = nl + 1;
-          lastGood = start + pos;
-          continue;
-        }
-        let obj;
-        try {
-          obj = JSON.parse(lineText);
-        } catch {
-          break;
-        }
-
-        const extracted = extractSessionTurn(obj);
-        if (extracted) {
-          const ts = typeof obj.created_at === 'string' ? obj.created_at : '';
-          const step = typeof obj.step_index === 'number' ? obj.step_index : null;
-          entry.turns.push({
-            step,
-            offset: lineStart,
-            len: lineLen,
-            role: extracted.role,
-            ts,
-          });
-          if (extracted.role === 'user' && !entry.title) {
-            entry.title = extracted.text.slice(0, 50);
-          }
-          if (typeof obj.created_at === 'string') entry.updated_at = obj.created_at;
-        }
-        pos = nl + 1;
-        lastGood = start + pos;
-      }
-      entry.nextOffset = lastGood;
-    }
-
-    entry.size = stat.size;
-    entry.mtimeMs = stat.mtimeMs;
-    index.sessions[convId] = entry;
-    return true;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function syncSessionIndex() {
-  const loaded = loadSessionIndex();
-  const index = loaded.index;
-  let changed = loaded.changed;
-  if (!index.sessions || typeof index.sessions !== 'object' || Array.isArray(index.sessions)) {
-    index.sessions = {};
-    changed = true;
-  }
-  if (index.version !== 1) {
-    index.version = 1;
-    changed = true;
-  }
-
-  const found = listSessionFiles();
-  const diskIds = new Set();
-  for (const item of found) {
-    diskIds.add(item.convId);
-    try {
-      if (syncOneSession(index, item.convId, item.file, item.stat)) changed = true;
-    } catch (err) {
-      const message = err && err.message ? err.message : String(err);
-      console.error(`[elys-mcp] session ${item.convId}: ${message}`);
-    }
-  }
-  for (const convId of Object.keys(index.sessions)) {
-    if (!diskIds.has(convId)) {
-      delete index.sessions[convId];
-      changed = true;
-    }
-  }
-
-  if (changed) {
-    ensureBaseDir();
-    atomicWrite(SESSION_INDEX_FILE, `${JSON.stringify(index, null, 1)}\n`);
-  }
-  return index;
-}
-
-function readSessionTurns(session) {
-  const turns = Array.isArray(session.turns) ? session.turns : [];
-  const out = [];
-  if (turns.length === 0) return out;
-
-  let fd;
-  try {
-    fd = fs.openSync(session.file, 'r');
-  } catch {
-    return out;
-  }
-  try {
-    for (const turn of turns) {
-      if (
-        !turn ||
-        typeof turn.offset !== 'number' ||
-        typeof turn.len !== 'number' ||
-        turn.len <= 0
-      ) {
-        continue;
-      }
-      const buf = Buffer.alloc(turn.len);
-      let read = 0;
-      while (read < turn.len) {
-        const n = fs.readSync(fd, buf, read, turn.len - read, turn.offset + read);
-        if (n <= 0) break;
-        read += n;
-      }
-      if (read !== turn.len) continue;
-      let obj;
-      try {
-        obj = JSON.parse(buf.toString('utf8'));
-      } catch {
-        continue;
-      }
-      const extracted = extractSessionTurn(obj);
-      if (!extracted || extracted.role !== turn.role) continue;
-      out.push({ step: turn.step, role: turn.role, text: extracted.text });
-    }
-  } catch {
-    return out;
-  } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // Ignore close errors on read-only descriptors.
-    }
-  }
-  return out;
-}
-
-function sessionTimeValue(entry) {
-  if (!entry || typeof entry.updated_at !== 'string' || !entry.updated_at) return 0;
-  const parsed = Date.parse(entry.updated_at);
-  return Number.isNaN(parsed) ? 0 : parsed;
-}
-
-function sortedSessionEntries(index) {
-  return Object.entries(index.sessions).sort((a, b) => {
-    const diff = sessionTimeValue(b[1]) - sessionTimeValue(a[1]);
-    if (diff !== 0) return diff;
-    if (a[0] < b[0]) return -1;
-    if (a[0] > b[0]) return 1;
-    return 0;
+function openRag() {
+  return openRagIndex({
+    baseDir: BASE_DIR,
+    sessionRoot: SESSION_ROOT,
+    corpusConfigPath: CORPUS_CONFIG,
   });
+}
+
+function normalizeKeywords(value) {
+  if (value === undefined) return undefined;
+  if (
+    !Array.isArray(value) ||
+    value.length < 1 ||
+    value.length > 5 ||
+    value.some((keyword) => typeof keyword !== 'string' || keyword.length === 0)
+  ) {
+    throw new Error('keywords 必须是 1~5 个非空字符串');
+  }
+  return value.map((keyword) => keyword.toLowerCase());
+}
+
+function normalizeQuery(value) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error('query 必须是非空字符串');
+  }
+  return value.trim();
+}
+
+function requireSearchInput(query, keywords) {
+  if (!query && !keywords) {
+    throw new Error('query 或 keywords 至少提供一个');
+  }
 }
 
 function oneLine(value) {
@@ -747,51 +434,162 @@ function cleanTitle(value) {
     .trim();
 }
 
-function sessionListAction(args) {
+function sessionTimeValue(entry) {
+  if (!entry || typeof entry.updated_at !== 'string' || !entry.updated_at) return 0;
+  const parsed = Date.parse(entry.updated_at);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+async function sliceAction(ns, args) {
+  const keywords = normalizeKeywords(args.keywords);
+  const query = normalizeQuery(args.query);
+  requireSearchInput(query, keywords);
+
+  let radius = args.radius === undefined ? DEFAULT_RADIUS : args.radius;
+  if (typeof radius !== 'number' || !Number.isInteger(radius) || radius < 0) {
+    throw new Error('radius 必须是非负整数');
+  }
+
+  let maxChars = args.max_chars === undefined ? DEFAULT_SLICE_CHARS : args.max_chars;
+  if (typeof maxChars !== 'number' || !Number.isFinite(maxChars) || maxChars <= 0) {
+    throw new Error('max_chars 必须是正数');
+  }
+  maxChars = Math.floor(maxChars);
+  if (maxChars > MAX_SLICE_CHARS) maxChars = MAX_SLICE_CHARS;
+
+  const onlyFact = args.only_fact === undefined ? false : args.only_fact;
+  if (typeof onlyFact !== 'boolean') throw new Error('only_fact 必须是布尔值');
+
+  const rag = openRag();
+  try {
+    await rag.syncLedgers({ only: ns, backfill: Boolean(query) });
+    const hits = await rag.searchChunks({
+      sourceType: 'ledger',
+      sourceKey: ns,
+      query,
+      keywords,
+      onlyFact,
+      newestFirst: true,
+      limit: RAG_SEARCH_LIMIT,
+    });
+    if (hits.length === 0) return '未找到匹配的记录。'.slice(0, maxChars);
+
+    const crossNamespace = ns === null;
+    const expanded = rag.expandWithRadius({ hits, radius, onlyFact });
+    const expandedByKey = new Map(expanded.map((group) => [group.source_key, group]));
+    const grouped = new Map();
+    for (const hit of hits) {
+      let group = grouped.get(hit.source_key);
+      if (!group) {
+        group = { source_key: hit.source_key, bestScore: Number.NEGATIVE_INFINITY, hits: [] };
+        grouped.set(hit.source_key, group);
+      }
+      group.hits.push(hit);
+      if (hit.score > group.bestScore) group.bestScore = hit.score;
+    }
+    const groups = Array.from(grouped.values()).sort((a, b) => {
+      if (a.bestScore !== b.bestScore) return b.bestScore - a.bestScore;
+      return a.source_key.localeCompare(b.source_key);
+    });
+
+    let out = '';
+    let truncated = false;
+
+    function appendLine(line) {
+      const prefix = out.length > 0 && !out.endsWith('\n') ? '\n' : '';
+      if (out.length + prefix.length + line.length <= maxChars) {
+        out += prefix + line;
+        return true;
+      }
+      const remaining = maxChars - out.length - prefix.length;
+      if (remaining > 0) out += prefix + line.slice(0, remaining);
+      return false;
+    }
+
+    function appendSeparator() {
+      const separator = '\n---\n';
+      if (out.length + separator.length > maxChars) return false;
+      out += separator;
+      return true;
+    }
+
+    for (const group of groups) {
+      if (truncated) break;
+      const expandedGroup = expandedByKey.get(group.source_key);
+      if (!expandedGroup) continue;
+      if (crossNamespace) {
+        if (!appendLine(`[${group.source_key}]`)) break;
+      }
+      let emittedInterval = false;
+      for (const interval of expandedGroup.intervals) {
+        if (interval.rows.length === 0) continue;
+        if (emittedInterval && !appendSeparator()) {
+          truncated = true;
+          break;
+        }
+        emittedInterval = true;
+        for (const row of interval.rows) {
+          if (!appendLine(`#${row.item_seq} ${row.text}`)) {
+            truncated = true;
+            break;
+          }
+        }
+        if (truncated) break;
+      }
+    }
+
+    try {
+      await rag.touchChunks(hits.map((hit) => hit.id));
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      console.error(`[elys-mcp] touch ledger hits: ${message}`);
+    }
+    return out || '未找到匹配的记录。'.slice(0, maxChars);
+  } finally {
+    rag.close();
+  }
+}
+
+async function sessionListAction(args) {
   let limit = args.limit === undefined ? DEFAULT_SESSION_LIMIT : args.limit;
   if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1) {
     throw new Error('limit 必须是正数');
   }
   limit = Math.min(MAX_SESSION_LIMIT, Math.floor(limit));
 
-  const index = syncSessionIndex();
-  const sessions = sortedSessionEntries(index)
-    .filter(([, entry]) => Array.isArray(entry.turns) && entry.turns.length > 0)
-    .slice(0, limit);
+  const rag = openRag();
+  try {
+    await rag.syncSessions({ backfill: false });
+    const sessions = rag.listSessions({ limit });
+    if (sessions.length === 0) return '未找到会话记录。';
 
-  if (sessions.length === 0) return '未找到会话记录。';
+    const lines = sessions.map((entry) => {
+      const updated = typeof entry.updated_at === 'string' ? entry.updated_at : '';
+      const title = cleanTitle(typeof entry.title === 'string' ? entry.title : '');
+      return `${entry.conv_id} | ${updated} | turns=${entry.turn_count} | ${title}`;
+    });
 
-  const lines = sessions.map(([convId, entry]) => {
-    const updated = typeof entry.updated_at === 'string' ? entry.updated_at : '';
-    const title = cleanTitle(typeof entry.title === 'string' ? entry.title : '');
-    return `${convId} | ${updated} | turns=${entry.turns.length} | ${title}`;
-  });
-
-  let out = '';
-  for (const line of lines) {
-    const prefix = out.length > 0 ? '\n' : '';
-    if (out.length + prefix.length + line.length <= MAX_SESSION_LIST_CHARS) {
-      out += prefix + line;
-    } else {
-      const remaining = MAX_SESSION_LIST_CHARS - out.length - prefix.length;
-      if (remaining > 0) out += prefix + line.slice(0, remaining);
-      break;
+    let out = '';
+    for (const line of lines) {
+      const prefix = out.length > 0 ? '\n' : '';
+      if (out.length + prefix.length + line.length <= MAX_SESSION_LIST_CHARS) {
+        out += prefix + line;
+      } else {
+        const remaining = MAX_SESSION_LIST_CHARS - out.length - prefix.length;
+        if (remaining > 0) out += prefix + line.slice(0, remaining);
+        break;
+      }
     }
+    return out;
+  } finally {
+    rag.close();
   }
-  return out;
 }
 
-function sessionSliceAction(args) {
-  const rawKeywords = args.keywords;
-  if (
-    !Array.isArray(rawKeywords) ||
-    rawKeywords.length < 1 ||
-    rawKeywords.length > 5 ||
-    rawKeywords.some((k) => typeof k !== 'string' || k.length === 0)
-  ) {
-    throw new Error('keywords 必须是 1~5 个非空字符串');
-  }
-  const keywords = rawKeywords.map((k) => k.toLowerCase());
+async function sessionSliceAction(args) {
+  const keywords = normalizeKeywords(args.keywords);
+  const query = normalizeQuery(args.query);
+  requireSearchInput(query, keywords);
   const newestFirst = args.newest_first !== false;
 
   let radius = args.radius === undefined ? DEFAULT_SESSION_RADIUS : args.radius;
@@ -814,99 +612,486 @@ function sessionSliceAction(args) {
     convId = args.conv_id;
   }
 
-  const index = syncSessionIndex();
-  let sessions;
-  if (convId !== null) {
-    const entry = index.sessions[convId];
-    if (!entry) return '未找到匹配的会话记录。';
-    sessions = [[convId, entry]];
-  } else {
-    sessions = sortedSessionEntries(index);
+  const rag = openRag();
+  try {
+    await rag.syncSessions({ backfill: Boolean(query) });
+    const hits = await rag.searchChunks({
+      sourceType: 'session',
+      sourceKey: convId,
+      query,
+      keywords,
+      onlyFact: false,
+      newestFirst,
+      limit: RAG_SEARCH_LIMIT,
+    });
+    if (hits.length === 0) return '未找到匹配的会话记录。';
+
+    const grouped = new Map();
+    for (const hit of hits) {
+      let list = grouped.get(hit.source_key);
+      if (!list) {
+        list = [];
+        grouped.set(hit.source_key, list);
+      }
+      list.push(hit);
+    }
+
+    const ranked = [];
+    for (const [id, sessionHits] of grouped) {
+      const meta = rag.getSession(id);
+      if (!meta || !meta.turn_count) continue;
+      let maxScore = Number.NEGATIVE_INFINITY;
+      for (const hit of sessionHits) {
+        if (hit.score > maxScore) maxScore = hit.score;
+      }
+      ranked.push({ id, hits: sessionHits, meta, maxScore });
+    }
+    ranked.sort((a, b) => {
+      if (a.maxScore !== b.maxScore) return b.maxScore - a.maxScore;
+      const timeDiff = sessionTimeValue(b.meta) - sessionTimeValue(a.meta);
+      if (timeDiff !== 0) return timeDiff;
+      return a.id.localeCompare(b.id);
+    });
+    const sessions = ranked.slice(0, MAX_SESSION_SLICE_SESSIONS);
+    if (sessions.length === 0) return '未找到匹配的会话记录。';
+
+    let out = '';
+    const touched = [];
+
+    function appendLine(line) {
+      const prefix = out.length > 0 ? '\n' : '';
+      if (out.length + prefix.length + line.length <= maxChars) {
+        out += prefix + line;
+        return true;
+      }
+      const remaining = maxChars - out.length - prefix.length;
+      if (remaining > 0) out += prefix + line.slice(0, remaining);
+      return false;
+    }
+
+    for (const session of sessions) {
+      const turns = rag.getSessionTurns(session.id);
+      if (turns.length === 0) continue;
+      const positionBySeq = new Map(turns.map((turn, index) => [turn.item_seq, index]));
+      const hitPositions = [];
+      for (const hit of session.hits) {
+        const position = positionBySeq.get(hit.item_seq);
+        if (position !== undefined) {
+          hitPositions.push({ position, seq: hit.item_seq, score: hit.score, id: hit.id });
+        }
+      }
+      if (hitPositions.length === 0) continue;
+
+      const updated = typeof session.meta.updated_at === 'string' ? session.meta.updated_at : '';
+      const header = `[session:${session.id} | ${updated}]`;
+      const selected = new Array(turns.length).fill(false);
+      const byScore = Boolean(query);
+
+      if (byScore || newestFirst) {
+        let budget = Math.max(
+          0,
+          maxChars - out.length - (out.length > 0 ? 1 : 0) - header.length - 1,
+        );
+        let picked = 0;
+        const ordered = hitPositions.slice().sort((a, b) => {
+          if (byScore && a.score !== b.score) return b.score - a.score;
+          return newestFirst ? b.seq - a.seq : a.seq - b.seq;
+        });
+        for (const hit of ordered) {
+          const start = Math.max(0, hit.position - radius);
+          const end = Math.min(turns.length - 1, hit.position + radius);
+          let cost = 0;
+          for (let i = start; i <= end; i += 1) {
+            if (!selected[i]) cost += Math.min(turns[i].text.length, SESSION_TURN_MAX_CHARS) + 16;
+          }
+          if (picked > 0 && cost > budget) break;
+          for (let i = start; i <= end; i += 1) {
+            if (!selected[i]) {
+              selected[i] = true;
+              picked += 1;
+            }
+          }
+          budget -= cost;
+          if (budget <= 0) break;
+        }
+      } else {
+        for (const hit of hitPositions) {
+          const start = Math.max(0, hit.position - radius);
+          const end = Math.min(turns.length - 1, hit.position + radius);
+          for (let i = start; i <= end; i += 1) selected[i] = true;
+        }
+      }
+
+      if (!appendLine(header)) break;
+      for (const hp of hitPositions) {
+        if (selected[hp.position]) touched.push(hp.id);
+      }
+
+      let truncated = false;
+      for (let i = 0; i < turns.length; i += 1) {
+        if (!selected[i]) continue;
+        const turn = turns[i];
+        const text = turn.text.slice(0, SESSION_TURN_MAX_CHARS);
+        const line = `#${turn.step_index} ${turn.role}: ${text}`;
+        if (!appendLine(line)) {
+          truncated = true;
+          break;
+        }
+      }
+      if (truncated) break;
+    }
+
+    if (touched.length > 0) {
+      try {
+        await rag.touchChunks(touched);
+      } catch (err) {
+        const message = err && err.message ? err.message : String(err);
+        console.error(`[elys-mcp] touch session hits: ${message}`);
+      }
+    }
+    return out || '未找到匹配的会话记录。';
+  } finally {
+    rag.close();
+  }
+}
+
+function normalizeCollection(value) {
+  if (value === undefined || value === '*') return null;
+  if (typeof value !== 'string' || !COLLECTION_RE.test(value)) {
+    throw new Error('collection 不合法（仅允许 * 或 1~32 位字母、数字、下划线或连字符）');
+  }
+  return value;
+}
+
+function corpusListAction() {
+  const rag = openRag();
+  try {
+    const info = rag.listCorpusCollections();
+    const lines = [
+      `config: ${info.configPath || '（未配置）'}`,
+      `embed_model: ${info.embedModel}`,
+    ];
+    if (info.collections.length === 0) {
+      lines.push('（尚无已配置或已入库的知识库集合）');
+      return lines.join('\n');
+    }
+    for (const col of info.collections) {
+      const updated = col.last_updated_at ? new Date(col.last_updated_at).toISOString() : '-';
+      const embedMode = col.embed_default ? 'on' : 'off';
+      lines.push(
+        `${col.collection} (${col.label}) | files=${col.file_count} | chunks=${col.chunk_count} | vectors=${col.embedded_count}/${col.chunk_count} (embed=${embedMode}) | updated=${updated}`,
+      );
+    }
+    return lines.join('\n');
+  } finally {
+    rag.close();
+  }
+}
+
+async function corpusSyncAction(args) {
+  const collection = normalizeCollection(args.collection);
+  const backfill = args.backfill === undefined ? false : args.backfill;
+  if (typeof backfill !== 'boolean') throw new Error('backfill 必须是布尔值');
+
+  const rag = openRag();
+  try {
+    const res = await rag.syncCorpus({ onlyCollection: collection, backfill });
+    if (!res.configured) {
+      return '未找到语料配置文件（corpus.config.json），请设置 ELYS_CORPUS_CONFIG 或在 ledgers 目录放置 corpus.config.json。';
+    }
+    const lines = [
+      `config: ${res.configPath}`,
+      `scope: ${collection || '*'}`,
+      `files: ${res.files} (added=${res.added}, updated=${res.updated}, meta=${res.metaUpdated}, unchanged=${res.unchanged}, pruned=${res.pruned})`,
+      `chunks: ${res.totalChunks}`,
+    ];
+    if (res.backfill) {
+      lines.push(
+        `backfill: embedded=${res.backfill.embedded}, remaining=${res.backfill.remaining ?? 0}, ok=${res.backfill.ok}${res.backfill.reason ? ` (${res.backfill.reason})` : ''}`,
+      );
+    }
+    if (res.warnings.length > 0) {
+      lines.push(`warnings (${res.warnings.length}):`);
+      for (const w of res.warnings.slice(0, 5)) lines.push(`- ${w}`);
+      if (res.warnings.length > 5) lines.push(`- …其余 ${res.warnings.length - 5} 条已省略`);
+    }
+    return lines.join('\n');
+  } finally {
+    rag.close();
+  }
+}
+
+function normalizeSourceKey(value) {
+  if (value === undefined) return null;
+  if (
+    typeof value !== 'string' ||
+    !value.trim() ||
+    value.length > 512 ||
+    value.includes('\0') ||
+    value.includes('..')
+  ) {
+    throw new Error('source_key 不合法');
+  }
+  return value.trim();
+}
+
+function buildCardHopHints(rag, topGroups) {
+  const cardEntries = [];
+  for (const group of topGroups) {
+    const meta = rag.getCorpusFile(group.source_key);
+    if (meta && meta.parser === 'concept-cards') cardEntries.push({ group, meta });
+    if (cardEntries.length >= 2) break;
+  }
+  if (cardEntries.length === 0) return [];
+
+  const rawFiles = rag.listCorpusFiles({ collection: 'logic-raw' });
+  const cardMetaMap = new Map();
+  for (const cf of rag.listCorpusFiles({ collection: cardEntries[0].meta.collection })) {
+    if (cf.parser !== 'concept-cards') continue;
+    const base = path.basename(cf.source_key);
+    let aliases = [base];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cf.abs_path, 'utf8'));
+      const title = String(parsed.title || '').replace(/[（(][^）)]*[）)]/g, '').trim();
+      const author = String(parsed.author || '').split(/[（(/、,，]/)[0].trim();
+      if (title.length >= 2) aliases.push(title);
+      if (author.length >= 2) aliases.push(author);
+    } catch { /* ignore unreadable peer card */ }
+    cardMetaMap.set(cf.source_key, aliases);
   }
 
-  let out = '';
-  let emittedSessions = 0;
+  const lines = [];
+  const seen = new Set();
+  const pushUnique = (line) => {
+    if (!seen.has(line)) { seen.add(line); lines.push(line); }
+  };
 
-  function appendLine(line) {
-    const prefix = out.length > 0 ? '\n' : '';
-    if (out.length + prefix.length + line.length <= maxChars) {
-      out += prefix + line;
+  for (const { group, meta } of cardEntries) {
+    let card;
+    try {
+      card = JSON.parse(fs.readFileSync(meta.abs_path, 'utf8'));
+    } catch { continue; }
+
+    // 1. 匹配对应 logic-raw 原典
+    const baseName = path.basename(meta.source_key);
+    const numId = String(card.work_id || (baseName.match(/^(\d{2})_/) || [])[1] || '').padStart(2, '0');
+    const fileMatch = String(card.file || '').match(/[\w\u4e00-\u9fff.-]+\.txt/i);
+    let rawHit = fileMatch ? rawFiles.find((rf) => rf.source_key.endsWith(`/${fileMatch[0]}`)) : null;
+    if (!rawHit && /^\d{2}$/.test(numId)) {
+      const candidates = rawFiles.filter((rf) => {
+        const b = path.basename(rf.source_key);
+        return b.startsWith(`${numId}__`) || b.startsWith(`L${numId}__`);
+      });
+      rawHit = candidates.find((rf) => rf.source_key.includes('__OCR_')) || candidates[0] || null;
+    }
+    if (rawHit) pushUnique(`- raw: ${rawHit.source_key}`);
+
+    // 2. 按命中块相关度精选 cross_refs 并解析目标卡片 source_key
+    const refs = Array.isArray(card.cross_refs) ? card.cross_refs : [];
+    const hitTerms = group.hits
+      .flatMap((h) => String(h.tags || '').split(/[,:：\s/／()（）]+/))
+      .filter((t) => t.length >= 2 && t !== meta.collection);
+    const scoredRefs = refs
+      .map((r, idx) => {
+        const here = typeof r === 'string' ? r : String(r?.concept_here || '');
+        const elsewhere = typeof r === 'string' ? '' : String(r?.likely_elsewhere || '');
+        const combined = `${here} ${elsewhere}`;
+        const score = hitTerms.reduce((acc, term) => acc + (combined.includes(term) ? 1 : 0), 0);
+        return { here, elsewhere, score, idx };
+      })
+      .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
+      .slice(0, 3);
+
+    for (const ref of scoredRefs) {
+      let targetKey = null;
+      const jsonMention = ref.elsewhere.match(/\b(\d{2}_[a-z0-9_]+\.json)\b/i);
+      if (jsonMention) {
+        for (const [k] of cardMetaMap) {
+          if (k.endsWith(`/${jsonMention[1]}`)) { targetKey = k; break; }
+        }
+      }
+      if (!targetKey) {
+        for (const [k, aliases] of cardMetaMap) {
+          if (k === meta.source_key) continue;
+          if (aliases.some((a) => ref.elsewhere.includes(a))) { targetKey = k; break; }
+        }
+      }
+      const shortHere = oneLine(ref.here).slice(0, 32);
+      const shortTarget = oneLine(ref.elsewhere).slice(0, 56);
+      pushUnique(`- ref: ${shortHere} -> ${shortTarget}${targetKey ? ` [${targetKey}]` : ''}`);
+    }
+  }
+  return lines.length > 0 ? ['[hop-hints]', ...lines.slice(0, 8)] : [];
+}
+
+async function corpusSliceAction(args) {
+  const keywords = normalizeKeywords(args.keywords);
+  const query = normalizeQuery(args.query);
+  requireSearchInput(query, keywords);
+  const collection = normalizeCollection(args.collection);
+  const sourceKey = normalizeSourceKey(args.source_key);
+
+  let radius = args.radius === undefined ? DEFAULT_CORPUS_RADIUS : args.radius;
+  if (typeof radius !== 'number' || !Number.isInteger(radius) || radius < 0) {
+    throw new Error('radius 必须是非负整数');
+  }
+
+  let maxChars = args.max_chars === undefined ? DEFAULT_SLICE_CHARS : args.max_chars;
+  if (typeof maxChars !== 'number' || !Number.isFinite(maxChars) || maxChars <= 0) {
+    throw new Error('max_chars 必须是正数');
+  }
+  maxChars = Math.floor(maxChars);
+  if (maxChars > MAX_SLICE_CHARS) maxChars = MAX_SLICE_CHARS;
+
+  let maxDocs = args.max_docs === undefined ? DEFAULT_CORPUS_MAX_DOCS : args.max_docs;
+  if (typeof maxDocs !== 'number' || !Number.isFinite(maxDocs) || maxDocs < 1) {
+    throw new Error('max_docs 必须是正数');
+  }
+  maxDocs = Math.min(MAX_CORPUS_MAX_DOCS, Math.floor(maxDocs));
+
+  const rag = openRag();
+  try {
+    const hits = await rag.searchChunks({
+      sourceType: 'corpus',
+      sourceKey,
+      collection,
+      query,
+      keywords,
+      onlyFact: false,
+      newestFirst: false,
+      limit: RAG_SEARCH_LIMIT,
+    });
+    if (hits.length === 0) {
+      const info = rag.listCorpusCollections();
+      const totalChunks = info.collections
+        .filter((c) => !collection || c.collection === collection)
+        .reduce((sum, c) => sum + c.chunk_count, 0);
+      if (totalChunks === 0) {
+        return '知识库尚未建立索引，请先运行 corpus_sync 或离线 rag-backfill.mjs --source corpus。'.slice(
+          0,
+          maxChars,
+        );
+      }
+      return '未找到匹配的知识库片段。'.slice(0, maxChars);
+    }
+
+    const grouped = new Map();
+    for (const hit of hits) {
+      let group = grouped.get(hit.source_key);
+      if (!group) {
+        group = { source_key: hit.source_key, bestScore: Number.NEGATIVE_INFINITY, hits: [] };
+        grouped.set(hit.source_key, group);
+      }
+      group.hits.push(hit);
+      if (hit.score > group.bestScore) group.bestScore = hit.score;
+    }
+    const topGroups = Array.from(grouped.values())
+      .sort((a, b) => {
+        if (a.bestScore !== b.bestScore) return b.bestScore - a.bestScore;
+        return a.source_key.localeCompare(b.source_key);
+      })
+      .slice(0, maxDocs);
+
+    const selectedHits = topGroups.flatMap((g) =>
+      g.hits
+        .slice()
+        .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.item_seq - b.item_seq))
+        .slice(0, 3),
+    );
+    const expanded = rag.expandWithRadius({ hits: selectedHits, radius, onlyFact: false });
+    const expandedByKey = new Map(expanded.map((group) => [group.source_key, group]));
+    const hopLines = buildCardHopHints(rag, topGroups);
+    const hopFooter = hopLines.length > 0 ? `\n\n${hopLines.join('\n')}` : '';
+    const bodyLimit =
+      hopFooter && maxChars > hopFooter.length + 200 ? maxChars - hopFooter.length : maxChars;
+
+    let out = '';
+    let truncated = false;
+
+    function appendLine(line) {
+      const prefix = out.length > 0 && !out.endsWith('\n') ? '\n' : '';
+      if (out.length + prefix.length + line.length <= bodyLimit) {
+        out += prefix + line;
+        return true;
+      }
+      const remaining = bodyLimit - out.length - prefix.length;
+      if (remaining > 0) out += prefix + line.slice(0, remaining);
+      return false;
+    }
+
+    function appendSeparator() {
+      const separator = '\n---\n';
+      if (out.length + separator.length > bodyLimit) return false;
+      out += separator;
       return true;
     }
-    const remaining = maxChars - out.length - prefix.length;
-    if (remaining > 0) out += prefix + line.slice(0, remaining);
-    return false;
-  }
 
-  for (const [id, entry] of sessions) {
-    if (emittedSessions >= MAX_SESSION_SLICE_SESSIONS) break;
-    const turns = readSessionTurns(entry);
-    if (turns.length === 0) continue;
-
-    const hits = [];
-    turns.forEach((turn, idx) => {
-      const haystack = turn.text.toLowerCase();
-      if (keywords.some((keyword) => haystack.includes(keyword))) hits.push(idx);
-    });
-    if (hits.length === 0) continue;
-
-    const selected = new Array(turns.length).fill(false);
-    if (newestFirst) {
-      // newest_first：从最新命中往前挑，装不下就停（解决 800+ 轮被旧内容占满）
-      let budget = maxChars;
-      let picked = 0;
-      const orderedHits = [...hits].reverse();
-      for (const hit of orderedHits) {
-        const start = Math.max(0, hit - radius);
-        const end = Math.min(turns.length - 1, hit + radius);
-        let cost = 0;
-        for (let i = start; i <= end; i += 1) {
-          if (!selected[i]) cost += turns[i].text.length + 16;
-        }
-        if (picked > 0 && cost > budget) break;
-        for (let i = start; i <= end; i += 1) {
-          if (!selected[i]) { selected[i] = true; picked += 1; }
-        }
-        budget -= cost;
-        if (budget <= 0) break;
-      }
-    } else {
-      for (const hit of hits) {
-        const start = Math.max(0, hit - radius);
-        const end = Math.min(turns.length - 1, hit + radius);
-        for (let i = start; i <= end; i++) selected[i] = true;
-      }
-    }
-
-    const updated = typeof entry.updated_at === 'string' ? entry.updated_at : '';
-    if (!appendLine(`[session:${id} | ${updated}]`)) break;
-    emittedSessions += 1;
-
-    let truncated = false;
-    for (let i = 0; i < turns.length; i++) {
-      if (!selected[i]) continue;
-      const turn = turns[i];
-      const text = turn.text.slice(0, SESSION_TURN_MAX_CHARS);
-      const line = `#${turn.step} ${turn.role}: ${text}`;
-      if (!appendLine(line)) {
+    for (let gIdx = 0; gIdx < topGroups.length; gIdx += 1) {
+      if (truncated) break;
+      const group = topGroups[gIdx];
+      const expandedGroup = expandedByKey.get(group.source_key);
+      if (!expandedGroup) continue;
+      if (gIdx > 0 && !appendSeparator()) {
         truncated = true;
         break;
       }
+      const fileMeta = rag.getCorpusFile(group.source_key);
+      const docHeader = fileMeta
+        ? `[doc:${group.source_key} | path=${fileMeta.abs_path}]`
+        : `[doc:${group.source_key}]`;
+      if (!appendLine(docHeader)) {
+        truncated = true;
+        break;
+      }
+      let emittedInterval = false;
+      for (const interval of expandedGroup.intervals) {
+        if (interval.rows.length === 0) continue;
+        if (emittedInterval && !appendLine('…')) {
+          truncated = true;
+          break;
+        }
+        emittedInterval = true;
+        for (const row of interval.rows) {
+          if (!appendLine(`#${row.item_seq} ${row.text}`)) {
+            truncated = true;
+            break;
+          }
+        }
+        if (truncated) break;
+      }
     }
-    if (truncated) break;
+    if (out && hopFooter && out.length + hopFooter.length <= maxChars) {
+      out += hopFooter;
+    }
+    return out || '未找到匹配的知识库片段。'.slice(0, maxChars);
+  } finally {
+    rag.close();
   }
-
-  return out || '未找到匹配的会话记录。';
 }
 
-function callTool(args) {
+async function callTool(args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw new Error('arguments 必须是对象');
   }
   const { action, namespace: ns } = args;
   if (typeof action !== 'string') throw new Error('action 必填');
-  if (action === 'session_list') return sessionListAction(args);
-  if (action === 'session_slice') return sessionSliceAction(args);
+  if (action === 'session_list') return await sessionListAction(args);
+  if (action === 'session_slice') return await sessionSliceAction(args);
+  if (action === 'corpus_list') return corpusListAction();
+  if (action === 'corpus_sync') return await corpusSyncAction(args);
+  if (action === 'corpus_slice') return await corpusSliceAction(args);
+
+  if (action === 'slice') {
+    let sliceNs = null;
+    if (ns !== undefined && ns !== '*') {
+      if (typeof ns !== 'string' || !NS_RE.test(ns)) {
+        throw new Error('namespace 不合法（仅允许 1~32 位字母、数字、下划线或连字符）');
+      }
+      sliceNs = ns;
+    }
+    return await sliceAction(sliceNs, args);
+  }
+
   if (typeof ns !== 'string' || !NS_RE.test(ns)) {
     throw new Error('namespace 不合法（仅允许 1~32 位字母、数字、下划线或连字符）');
   }
@@ -915,11 +1100,9 @@ function callTool(args) {
     case 'read_state':
       return readStateAction(ns);
     case 'append':
-      return appendAction(ns, args);
+      return await appendAction(ns, args);
     case 'commit_state':
       return commitStateAction(ns, args);
-    case 'slice':
-      return sliceAction(ns, args);
     case 'rollback':
       return rollbackAction(ns);
     default:
@@ -927,7 +1110,7 @@ function callTool(args) {
   }
 }
 
-function handleToolsCall(id, params) {
+async function handleToolsCall(id, params) {
   if (!params || typeof params !== 'object' || typeof params.name !== 'string') {
     sendError(id, -32602, 'tools/call 需要 params.name');
     return;
@@ -945,7 +1128,7 @@ function handleToolsCall(id, params) {
   }
 
   try {
-    const text = callTool(params.arguments || {});
+    const text = await callTool(params.arguments || {});
     send({
       jsonrpc: '2.0',
       id,
@@ -964,7 +1147,7 @@ function handleToolsCall(id, params) {
   }
 }
 
-function handleMessage(msg) {
+async function handleMessage(msg) {
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
     sendError(null, -32600, 'Invalid Request');
     return;
@@ -994,7 +1177,7 @@ function handleMessage(msg) {
           result: {
             protocolVersion,
             capabilities: { tools: {} },
-            serverInfo: { name: 'elysee-memory', version: '2.2.0' },
+            serverInfo: { name: 'elysee-memory', version: '3.1.0' },
           },
         });
         break;
@@ -1006,7 +1189,7 @@ function handleMessage(msg) {
         send({ jsonrpc: '2.0', id, result: { tools: [TOOL_DEF] } });
         break;
       case 'tools/call':
-        handleToolsCall(id, msg.params);
+        await handleToolsCall(id, msg.params);
         break;
       default:
         sendError(id, -32601, `Method not found: ${method}`);
@@ -1021,7 +1204,9 @@ function handleMessage(msg) {
 process.stdout.on('error', () => {});
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
+let queue = Promise.resolve();
+
+async function processLine(line) {
   if (!line.trim()) return;
   let msg;
   try {
@@ -1031,11 +1216,18 @@ rl.on('line', (line) => {
     return;
   }
   try {
-    handleMessage(msg);
+    await handleMessage(msg);
   } catch (err) {
     const message = err && err.message ? err.message : String(err);
     console.error(`[elys-mcp] uncaught: ${message}`);
     const hasId = msg && typeof msg === 'object' && Object.prototype.hasOwnProperty.call(msg, 'id');
     sendError(hasId ? msg.id : null, -32603, message);
   }
+}
+
+rl.on('line', (line) => {
+  queue = queue.then(() => processLine(line)).catch((err) => {
+    const message = err && err.message ? err.message : String(err);
+    console.error(`[elys-mcp] queue: ${message}`);
+  });
 });

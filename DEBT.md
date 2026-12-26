@@ -211,8 +211,8 @@ CLI：`elys archive [--older-than N] [--yes]` / `elys packs` / `elys restore <id
 | # | 现象 | 根因 | 修法 / 归属 |
 |---|---|---|---|
 | ~~G1~~ | ~~硬编码盘符路径~~ ✅ **2026-12-12 已修**：`import-memory.mjs` 改 `EXO_MEMORY_DIR`/相对定位，`trace.mjs` 改 `ELYS_TRACE_DIR`/相对定位，lint 补"正斜杠盘符"规则并自测 | `portability-lint.mjs` 仅匹配反斜杠 `C:\` / `powershell` / `win32`，漏检正斜杠盘符 `D:/` | 迁 Linux 时改环境变量/相对路径，并增强 `portability-lint.mjs` 盘符规则（归 `MIGRATION.md`） |
-| G2 | `loop.mjs` 已涨至 566 行（原记 508 行）；9 文件内核+格式层合计 1,679 行（主内核 4 文件 1,047 行） | 功能不断追加进 `loop.mjs` | 按 `ROADMAP.md` D4 拆出预算/工具循环/附言编排 |
-| G3 | `ui/style.css` 的 `#app` 网格定义 3 行（`48px 1fr 34px`），但 `ui/index.html` 有 4 个直系子元素（含 `.composer`），且页面品牌仍写 `ELYS` | 早期半成品 UI 骨架中途被叫停 | 归并入 C5 前端重做时一并清理 |
+| ~~G2~~ | ~~`loop.mjs` 已涨至 566 行（原记 508 行）；9 文件内核+格式层合计 1,679 行（主内核 4 文件 1,047 行）~~ ✅ **2026-12-23 / 12-26 已完成**：已拆出 `loop-tools.mjs`、`loop-budget.mjs` 与副循环 `lifecycle.mjs`，`loop.mjs` 瘦身至 ~295 行（实测 295 行） | 功能不断追加进 `loop.mjs` | 按 `ROADMAP.md` D4 拆出预算/工具循环/附言编排 |
+| ~~G3~~ | ~~`ui/style.css` 的 `#app` 网格定义 3 行（`48px 1fr 34px`），但 `ui/index.html` 有 4 个直系子元素（含 `.composer`），且页面品牌仍写 `ELYS`~~ ✅ **2026-12-26 已完成**：v4 UI 已重构 `#app` 网格为两行结构（`--topbar-h` + `minmax(0, 1fr)`）与 `.workspace` 三区布局，页面标题与品牌全面统一为 `Elysee` | 早期半成品 UI 骨架中途被叫停 | 归并入 C5 前端重做时一并清理 |
 
 ---
 
@@ -221,6 +221,6 @@ CLI：`elys archive [--older-than N] [--yes]` / `elys packs` / `elys restore <id
 | # | 现象 | 根因 | 修法 / 归属 |
 |---|---|---|---|
 | ~~G4~~ | ~~记忆库从 20 → 48 节点后，改写查询召回 2/4 → 0/4，近重复对 0 → 61~~ ✅ **2026-12-13 已修**：49 节点重建后可疑重复对 `61 → 0`（最高 0.848），改写查询恢复 `0/4 → 2/4`（词法/混合均持平 20 节点基线） | 三层叠加：① `import-dsh.mjs` 未过滤 DSH 系统注入模板且长摘要开头雷同；② `import-memory.mjs:132` CLI 入口未用 `fileURLToPath`，含空格路径下静默空跑导致手写摘要缺失；③ `recall.mjs` 缺少用户句/AI句分层与来源权重 | 已补 `isSystemInjected`/Jaccard 去重、`fileURLToPath` 入口修复，并在 `recall.mjs` 落地 `user`/`ai` 分层及权重（用户直记 1.30 > 原始提问碎片 1.25 > 手写摘要 1.10 > AI 巩固 1.00 > DSH 概览 0.80） |
-| G5 | `loop.mjs` 仍 566 行 | 功能持续追加 | D4 拆分（后端暂封盘，不擅自大重构） |
+| ~~G5~~ | ~~`loop.mjs` 仍 566 行~~ ✅ **2026-12-23 / 12-26 已完成**：同 G2，`loop.mjs` 已拆出 `loop-tools.mjs` / `loop-budget.mjs` / `lifecycle.mjs` 瘦身至 ~295 行 | 功能持续追加 | D4 拆分 |
 | G6 | `import-dsh` 每会话只出 1 摘要 + ≤3 片段，话题粒度粗 | 未用模型抽题 | 后续按需用 B5 的 flash 做"会话→多主题" |
-| G7 | 记忆库没有"刷新"机制（要手动跑） | 无调度 | B7-b |
+| G7 | 记忆库没有"刷新"机制（要手动跑）；*核实备注（2026-12-26）*：账本内周期/手动巩固与索引刷新已由 `lifecycle.mjs`（`consolidateEvery` / `onTurnEnd` / `runConsolidationNow`）及 MCP 脉冲 `pre-invocation-pulse.mjs` / RAG 增量同步（`rag-index.mjs` / `corpus_sync`）覆盖；仅外部 `exo/memory` 手写摘要跨库定时同步仍未接自动调度 | 无跨库定时调度 | B7-b（外部 `exo/memory` 定时同步边界保留） |

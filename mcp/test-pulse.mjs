@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -188,6 +189,98 @@ async function main() {
     assert.equal(p.injected, false, 'PASS7: 游标损坏应 fail-open 输出 {}');
     assert.equal(r.err, '', `PASS7: stderr 不应有杂音: ${r.err.slice(0, 200)}`);
     console.error('PASS 7: 损坏游标 → fail-open {}，退出码 0');
+  }
+
+  // ---------- PASS 8: >8KB 长回复后仍准确抓到最新 USER_EXPLICIT ----------
+  {
+    const watcher = 'conv_watch_long';
+    const baseline = await runHook({
+      conversationId: watcher,
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
+    });
+    assert.equal(parseSingle(baseline.out).injected, false, 'PASS8: 新窗口首轮只建基线');
+
+    writeTranscript('conv_long', [
+      userInput('长回复前的用户问题', 0),
+      planner('答'.repeat(20000), 1),
+    ]);
+    const longFile = path.join(
+      sessionRoot,
+      'conv_long',
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    assert.ok(fs.statSync(longFile).size > 8192, 'PASS8: 测试文件应超过 8KB');
+
+    const r = await runHook({
+      conversationId: watcher,
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
+    });
+    const p = parseSingle(r.out);
+    assert.equal(p.injected, true, 'PASS8: 应触发 peer 脉冲');
+    assert.ok(p.text.includes('conv_lon'), `PASS8: 应含 conv_long 摘要: ${p.text.slice(0, 300)}`);
+    assert.ok(
+      p.text.includes('长回复前的用户问题'),
+      `PASS8: 应命中 8KB 之前的用户提问: ${p.text.slice(0, 300)}`,
+    );
+    console.error('PASS 8: >8KB 长回复后仍抓到最新 USER_EXPLICIT');
+  }
+
+  // ---------- PASS 9: 半截 <USER_SETTINGS_CHANGE 残留被剥离 ----------
+  {
+    const watcher = 'conv_watch_long';
+    writeTranscript('conv_tag', [
+      userInput('真正的问题 <USER_SETTINGS_CHANGE>设置内容没闭合', 0),
+    ]);
+    const r = await runHook({
+      conversationId: watcher,
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
+    });
+    const p = parseSingle(r.out);
+    assert.equal(p.injected, true, 'PASS9: 应触发 peer 脉冲');
+    assert.ok(p.text.includes('conv_tag'), `PASS9: 应含 conv_tag 摘要: ${p.text.slice(0, 300)}`);
+    assert.ok(p.text.includes('真正的问题'), `PASS9: 应保留正文: ${p.text.slice(0, 300)}`);
+    assert.ok(
+      !p.text.includes('设置内容没闭合'),
+      `PASS9: 未闭合设置块内容应被剥离: ${p.text.slice(0, 300)}`,
+    );
+    assert.ok(
+      !p.text.includes('USER_SETTINGS_CHANGE'),
+      `PASS9: 半截标签应被剥离: ${p.text.slice(0, 300)}`,
+    );
+    console.error('PASS 9: 半截 <USER_SETTINGS_CHANGE 残留标签已剥离');
+  }
+
+  // ---------- PASS 10: indexTitle 优先读 index.sqlite sessions.title ----------
+  {
+    const db = new DatabaseSync(path.join(dataDir, 'index.sqlite'));
+    try {
+      db.exec("CREATE TABLE sessions (conv_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '')");
+      db.prepare('INSERT INTO sessions (conv_id, title) VALUES (?, ?)').run(
+        'conv_title',
+        'SQLite 里的标题',
+      );
+    } finally {
+      db.close();
+    }
+    writeTranscript('conv_title', [planner('只有模型回答，没有 USER_EXPLICIT', 1)]);
+    const r = await runHook({
+      conversationId: 'conv_watch_long',
+      hookEventName: 'PreInvocation',
+      invocationNum: 0,
+    });
+    const p = parseSingle(r.out);
+    assert.equal(p.injected, true, 'PASS10: 应触发 peer 脉冲');
+    assert.ok(p.text.includes('conv_tit'), `PASS10: 应含 conv_title 摘要: ${p.text.slice(0, 300)}`);
+    assert.ok(
+      p.text.includes('SQLite 里的标题'),
+      `PASS10: 应优先读 SQLite title: ${p.text.slice(0, 300)}`,
+    );
+    console.error('PASS 10: indexTitle 优先读 index.sqlite sessions.title');
   }
 
   console.error('ALL PASS');

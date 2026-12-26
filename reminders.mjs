@@ -115,6 +115,7 @@ export const SESSION_EVENTS = {
   RESUMED: 'resumed',
   WINDOW_TRUNCATED: 'window_truncated',
   BUDGET_EXHAUSTED: 'budget_exhausted',
+  LOOP_WARNING: 'loop_warning',
   LOOP_DETECTED: 'loop_detected',
   MODEL_ERROR: 'model_error',
   ARTIFACT_MISSING: 'artifact_missing',
@@ -141,6 +142,15 @@ export function sessionAnnotationFor(event, data = {}) {
         '不要说"已完成"。',
         '说明做到哪一步、还差什么，让下一轮接着做。',
       ].join(' ')
+    case SESSION_EVENTS.LOOP_WARNING: {
+      const tools = Array.isArray(data.tools) ? data.tools.join(' → ') : (data.tools || data.tool || '未知工具')
+      const detail = data.reason || (data.cycleLen ? `周期 ${data.cycleLen} 步重复` : '连续重复')
+      return [
+        `检测到你最近反复执行相同工具序列（${tools}，${detail}），但输出或进展几乎未变。`,
+        '禁止继续原样重复或仅微调同一脚本/命令重跑。',
+        '请立刻切换到不同的排查路径，或直接基于已拿到的证据向用户汇总结论与阻塞点；如果下一轮仍重复相同模式，系统将自动熔断中止。',
+      ].join(' ')
+    }
     case SESSION_EVENTS.LOOP_DETECTED:
       return [
         `检测到你重复了同一个调用（${data.tool}），已强制中断。`,

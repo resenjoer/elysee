@@ -222,6 +222,7 @@ export async function callModel({ model, messages, tools, signal, onEvent }) {
     return await model.completeStream({
       messages, tools: defs, signal,
       onDelta: (text) => onEvent({ type: 'delta', text }),
+      onReasoning: (text) => onEvent({ type: 'reasoning', text }),
     })
   }
   return await model.complete({ messages, tools: defs, signal })

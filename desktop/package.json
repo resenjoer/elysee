@@ -1,0 +1,83 @@
+{
+  "name": "elysee-desktop",
+  "version": "0.2.0",
+  "description": "Elysee Desktop Shell (Electron)",
+  "type": "module",
+  "main": "main.mjs",
+  "private": true,
+  "scripts": {
+    "icon": "node build-icon.mjs",
+    "start": "electron .",
+    "pack:dir": "electron-builder --win dir",
+    "pack:portable": "electron-builder --win portable",
+    "pack": "electron-builder --win dir portable"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.elysee.desktop",
+    "productName": "Elysee",
+    "asar": true,
+    "files": [
+      "main.mjs",
+      "preload.cjs",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "assets",
+        "to": "icons",
+        "filter": [
+          "elysee.ico",
+          "elysee.png",
+          "elysee-tray.ico",
+          "elysee-tray.png"
+        ]
+      },
+      {
+        "from": "..",
+        "to": "elys-core",
+        "filter": [
+          "*.mjs",
+          "ui/**/*",
+          "!test-*.mjs",
+          "!bench*.mjs",
+          "!run-*.mjs",
+          "!make-*.mjs",
+          "!probe-*.mjs",
+          "!verify-*.mjs",
+          "!arxiv*.mjs",
+          "!portability-lint.mjs",
+          "!eval.mjs",
+          "!feasibility.mjs",
+          "!attenuation.mjs",
+          "!trace.mjs"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/elysee.ico",
+      "artifactName": "Elysee-${version}-portable.${ext}"
+    },
+    "directories": {
+      "output": "dist"
+    }
+  }
+}

@@ -37,6 +37,29 @@ export function resolveKey() {
   return process.env.DEEPSEEK_API_KEY || keyFromCredentials() || null
 }
 
+function formatApiMessages(messages = []) {
+  return messages.map((m) => {
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      return {
+        role: 'assistant',
+        content: m.content ?? null,
+        tool_calls: m.tool_calls,
+      }
+    }
+    if (m.role === 'tool') {
+      const content = String(m.content ?? m.text ?? '')
+      if (m.tool_call_id) {
+        return { role: 'tool', tool_call_id: String(m.tool_call_id), content }
+      }
+      return { role: 'user', content }
+    }
+    return {
+      role: m.role,
+      content: String(m.content ?? m.text ?? ''),
+    }
+  })
+}
+
 export class OpenAICompatAdapter {
   #key
   #baseUrl
@@ -78,10 +101,7 @@ export class OpenAICompatAdapter {
     const limit = Number(maxTokens ?? this.#maxTokens ?? 4096)
     const body = {
       model: this.#model,
-      messages: messages.map((m) => ({
-        role: m.role === 'tool' ? 'user' : m.role,
-        content: m.content ?? m.text ?? '',
-      })),
+      messages: formatApiMessages(messages),
       temperature: 0,
       max_tokens: limit,
     }
@@ -113,17 +133,14 @@ export class OpenAICompatAdapter {
 
   /**
    * 流式补全（OpenAI 兼容 SSE）。
-   * 增量文本通过 onDelta(text) 回调；tool_calls 按 index 拼接后一次返回。
+   * 增量文本通过 onDelta(text) 回调，思维链通过 onReasoning(text) 回调；tool_calls 按 index 拼接后一次返回。
    * 原 complete() 完全不变。
    */
-  async completeStream({ messages, tools = [], signal, maxTokens, onDelta } = {}) {
+  async completeStream({ messages, tools = [], signal, maxTokens, onDelta, onReasoning } = {}) {
     const limit = Number(maxTokens ?? this.#maxTokens ?? 4096)
     const body = {
       model: this.#model,
-      messages: messages.map((m) => ({
-        role: m.role === 'tool' ? 'user' : m.role,
-        content: m.content ?? m.text ?? '',
-      })),
+      messages: formatApiMessages(messages),
       temperature: 0,
       max_tokens: limit,
       stream: true,
@@ -153,6 +170,7 @@ export class OpenAICompatAdapter {
     const decoder = new TextDecoder()
     let buf = ''
     let text = ''
+    let reasoning = ''
     const calls = new Map()          // index → {id, name, arguments}
     let usage = {}
     let finishReason = null
@@ -166,6 +184,13 @@ export class OpenAICompatAdapter {
       if (!ch) return
       if (ch.finish_reason) finishReason = ch.finish_reason
       const d = ch.delta || {}
+      const rc = typeof d.reasoning_content === 'string' && d.reasoning_content
+        ? d.reasoning_content
+        : (typeof d.reasoning === 'string' && d.reasoning ? d.reasoning : '')
+      if (rc) {
+        reasoning += rc
+        if (onReasoning) { try { onReasoning(rc) } catch { /* 回调异常不影响流 */ } }
+      }
       if (typeof d.content === 'string' && d.content) {
         text += d.content
         if (onDelta) { try { onDelta(d.content) } catch { /* 回调异常不影响流 */ } }
@@ -195,7 +220,7 @@ export class OpenAICompatAdapter {
     const toolCalls = [...calls.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => ({
       id: c.id || undefined, name: c.name, arguments: safeJson(c.arguments || '{}'),
     }))
-    return { text: text || null, toolCalls, usage, latencyMs: Date.now() - t0, finishReason }
+    return { text: text || null, reasoning: reasoning || null, toolCalls, usage, latencyMs: Date.now() - t0, finishReason }
   }
 
   async #once(body, signal) {
@@ -227,6 +252,7 @@ export class OpenAICompatAdapter {
 
     return {
       text: msg.content ?? null,
+      reasoning: msg.reasoning_content ?? msg.reasoning ?? null,
       toolCalls,
       usage: j.usage || {},
       latencyMs,

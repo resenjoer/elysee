@@ -4,16 +4,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { ElysStore } from './store.mjs'
-import { toolCallToRecord, stableStringify } from './adapt.mjs'
+import { toolCallToRecord } from './adapt.mjs'
 import { projectViewport, recordToText } from './viewport.mjs'
-import { maybeConsolidate } from './consolidate.mjs'
+import { recoverOrphans, createLifecycle } from './lifecycle.mjs'
 import { buildIndex, recall, renderRecallBlock } from './recall.mjs'
 import { listRules, renderRulesBlock } from './rules.mjs'
 import { renderPrompt } from './prompt.mjs'
 import { classifyResult, SESSION_EVENTS } from './reminders.mjs'
 import { renderProfileBlock } from './profile.mjs'
 import { installArtifactReader, createTooling, callModel } from './loop-tools.mjs'
-import { nextStopReason, isLastStep, makeAnnotators, sessionStartChecks, endTurnAnnotations, turnEndRecord } from './loop-budget.mjs'
+import { nextStopReason, isLastStep, makeAnnotators, sessionStartChecks, endTurnAnnotations, turnEndRecord, createLoopDetector } from './loop-budget.mjs'
 import { visible } from './branch.mjs'
 
 const DEFAULT_BUDGET = { maxSteps: 8, maxToolCalls: 16 }
@@ -30,8 +30,7 @@ export class Loop {
   #pins = []
   #lastProjection = null
   #policy
-  #consolidateEvery = 0
-  #turnCount = 0
+  #lifecycle = null
   #recallOn = false
   #recallBudget = 800
   #recallIndex = null
@@ -47,17 +46,17 @@ export class Loop {
   #usage = null
   #modelMs = 0
   #dedupeLimit = 3
+  #maxCycleLen = 6
+  #projectionFormat = 'structured'
   #approve = null
   #fullAccess = false
   #destructiveMode = 'ask'
-  #lastSig = ''
-  #sameSigCount = 0
   #branch = null
   #tooling
   #ann
 
-  /** @param {{store:ElysStore, model:{complete:Function}, tools:Record<string,object>, budget?:object, artifactDir?:string}} o */
-  constructor({ store, model, tools, budget, artifactDir }) {
+  /** @param {{store:ElysStore, model:{complete:Function}, tools:Record<string,object>, budget?:object, artifactDir?:string, lifecycle?:object}} o */
+  constructor({ store, model, tools, budget, artifactDir, lifecycle }) {
     this.#store = store
     this.#model = model
     this.#tools = tools || {}
@@ -67,7 +66,7 @@ export class Loop {
     this.#budgetTokens = this.#budget.tokens ?? 32000
     // D5：默认 fail-closed —— 写操作放行但记证据，破坏性操作默认拦截
     this.#policy = { allowWrite: true, allowDestructive: false, allowUndeclared: false, ...(budget?.policy || {}) }
-    this.#consolidateEvery = budget?.consolidateEvery ?? 0
+    this.#lifecycle = lifecycle || (budget?.consolidateEvery > 0 ? createLifecycle({ consolidateEvery: budget.consolidateEvery }) : null)
     this.#recallOn = budget?.recall !== false
     this.#recallBudget = budget?.recallBudget ?? 800
     this.#promptOn = budget?.prompt !== false
@@ -78,6 +77,8 @@ export class Loop {
     fs.mkdirSync(this.#artifactDir, { recursive: true })
     installArtifactReader({ store: this.#store, tools: this.#tools })
     this.#dedupeLimit = budget?.dedupeLimit ?? 3
+    this.#maxCycleLen = budget?.maxCycleLen ?? 6
+    this.#projectionFormat = budget?.projectionFormat || 'structured'
     this.#approve = budget?.approve || null
     this.#fullAccess = budget?.fullAccess === true
     this.#destructiveMode = budget?.destructive || 'ask'
@@ -137,7 +138,7 @@ export class Loop {
       recallTail = renderRecallBlock(items)
       this.#lastRecall = items
     }
-    const proj = projectViewport(recs, { turnId, window: this.#window, budgetTokens: this.#budgetTokens, pins: this.#pinsInPrefix ? [] : this.#pins, blocks, tail: recallTail })
+    const proj = projectViewport(recs, { turnId, window: this.#window, budgetTokens: this.#budgetTokens, pins: this.#pinsInPrefix ? [] : this.#pins, blocks, tail: recallTail, format: this.#projectionFormat })
     this.#lastProjection = { records: proj.windowSize, pinned: proj.pinnedCount ?? this.#pins.length, tokens: proj.tokens, total: recs.length }
     return proj.messages
   }
@@ -169,6 +170,8 @@ export class Loop {
       let steps = 0
       let toolCalls = 0
       let stopReason = 'completed'
+      const detector = createLoopDetector({ dedupeLimit: this.#dedupeLimit, maxCycleLen: this.#maxCycleLen })
+      let loopBreakTool = ''
 
       while (true) {
         const stop = nextStopReason({ steps, toolCalls, budget: this.#budget, signal })
@@ -215,27 +218,22 @@ export class Loop {
         const batch = []
         for (const c of calls) {
           if (signal?.aborted) { stopReason = 'aborted'; break }
-          const sig = c.name + '|' + stableStringify(c.arguments || {})
-          if (sig === this.#lastSig) {
-            this.#sameSigCount++
-            if (this.#sameSigCount >= this.#dedupeLimit) {
-              written.push(this.#append({
-                cls: 'ev', id: 'ev-loop-' + (this.#store.lastSeq + 1), kind: 'limit', src: 'loop',
-                detail: `repeat detected: ${c.name} ×${this.#sameSigCount + 1}`,
-              }, { validate: true }))
-              stopReason = 'loop_detected'
-              break
-            }
-          } else {
-            this.#lastSig = sig
-            this.#sameSigCount = 0
+          const dup = detector.checkCall(c.name, c.arguments)
+          if (dup.hit) {
+            written.push(this.#append({
+              cls: 'ev', id: 'ev-loop-' + (this.#store.lastSeq + 1), kind: 'limit', src: 'loop',
+              detail: `repeat detected: ${c.name} ×${dup.count}`,
+            }, { validate: true }))
+            loopBreakTool = c.name
+            stopReason = 'loop_detected'
+            break
           }
           const callId = c.id || `c${this.#store.lastSeq + 1}`
           written.push(this.#append(toolCallToRecord({ name: c.name, arguments: c.arguments || {} }, { id: callId, in: turnId }), { validate: true }))
           toolCalls++
           batch.push({ id: callId, name: c.name, arguments: c.arguments || {} })
           emit({ type: 'tool_call', id: callId, name: c.name, arguments: c.arguments || {} })
-          if (toolCalls >= this.#budget.maxToolCalls) break
+          if (Number.isFinite(this.#budget.maxToolCalls) && this.#budget.maxToolCalls > 0 && toolCalls >= this.#budget.maxToolCalls) break
         }
 
         if (batch.length) {
@@ -253,18 +251,34 @@ export class Loop {
             if (ann) written.push(ann)
             emit({ type: 'tool_ret', id: ret.of, name: callName, status: ret.status, code: ret.code })
           }
+          if (stopReason === 'completed') {
+            const verdict = detector.observeStep({
+              calls: batch,
+              results: fresh,
+              assistantText: out?.text || '',
+            })
+            if (verdict?.action === 'warn') {
+              const ann = this.#ann.session(turnId, SESSION_EVENTS.LOOP_WARNING, verdict)
+              if (ann) written.push(ann)
+              emit({ type: 'loop_warning', ...verdict })
+            } else if (verdict?.action === 'break') {
+              written.push(this.#append({
+                cls: 'ev', id: 'ev-loop-' + (this.#store.lastSeq + 1), kind: 'limit', src: 'loop',
+                detail: `cycle detected (${verdict.kind}, k=${verdict.cycleLen}): ${verdict.tools.join('->')}`,
+              }, { validate: true }))
+              loopBreakTool = verdict.tools.join(' → ')
+              stopReason = 'loop_detected'
+            }
+          }
         }
         if (stopReason !== 'completed') break
       }
 
-      written.push(...endTurnAnnotations({ annotateSession: this.#ann.session, turnId, stopReason, lastSig: this.#lastSig }))
+      written.push(...endTurnAnnotations({ annotateSession: this.#ann.session, turnId, stopReason, lastSig: loopBreakTool || detector.lastSig }))
       written.push(this.#append(turnEndRecord({ turnId, stopReason, steps, toolCalls, usage: this.#usage, modelMs: this.#modelMs }), { validate: true }))
 
       this.#store.sync()
-      this.#turnCount++
-      if (this.#consolidateEvery > 0 && this.#turnCount % this.#consolidateEvery === 0) {
-        await maybeConsolidate({ store: this.#store, adapter: this.#model, every: this.#consolidateEvery }).catch(() => null)
-      }
+      if (this.#lifecycle) await this.#lifecycle.onTurnEnd({ store: this.#store, adapter: this.#model, turnId, stopReason })
       emit({ type: 'turn_end', turnId, stopReason, steps, toolCalls })
       return { turnId, steps, toolCalls, stopReason, records: written }
     } finally {
@@ -274,15 +288,7 @@ export class Loop {
 
   /** 扫描账本：有 call 但无对应 ret 的，补一条 interrupted。 */
   resume() {
-    const recs = this.#store.readAll()
-    const rets = new Set(recs.filter((r) => r.cls === 'ret').map((r) => r.of))
-    let fixed = 0
-    for (const c of recs.filter((r) => r.cls === 'call')) {
-      if (rets.has(c.id)) continue
-      this.#append({ cls: 'ret', of: c.id, status: 'interrupted', val: 'resumed: no result recorded' }, { validate: true })
-      fixed++
-    }
-    return fixed
+    return recoverOrphans(this.#store, { branch: this.#branch }).fixed
   }
 }
 

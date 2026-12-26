@@ -74,18 +74,18 @@
 | C2 | 并发写策略 | 文件锁 vs 单写者守护 | 多进程/服务化 |
 | C3 | skill 记录格式 | 结构、创建时机、批准方式 | 程序性记忆 |
 | C4 | 分层上下文优先级 | 规则 / 账本 / 记忆库 谁优先 | 记忆库联动 |
-| C5 | UI 交接方式 | 你接 Antigravity 还是我出草图 | 前端开发 |
+| C5 | UI 交接方式 | ✅ 已完成（v4 极简 UI + Electron v0.2.0 桌面端，见 §二十一） | 前端已交付 |
 
-### D · 扩展（挂起）
+### D · 扩展（D1/D2/D4 已完成，其余挂起）
 
-| ID | 项 |
-|---|---|
-| D1 | 流式运行时 |
-| D2 | MCP 客户端（L1） |
-| D3 | DSH 迁移导入 |
-| D4 | 拆 `loop.mjs`（当前 566 行，原记 508 行） |
-| D5 | 目录重组（core/harness/adapters/app/tests/bench） |
-| D6 | 记忆库联动 M2/M4（M1 已于 B7 完成） |
+| ID | 项 | 状态 |
+|---|---|---|
+| D1 | 流式运行时 | ✅ 已完成（SSE `completeStream` + 中断，见 §二十） |
+| D2 | MCP 客户端（L1） | ✅ 已完成（`mcp-client.mjs`，见 §二十） |
+| D3 | DSH 迁移导入 | ⏸ 挂起 |
+| D4 | 拆 `loop.mjs`（已拆瘦至 ~295 行：`loop-tools.mjs` / `loop-budget.mjs` / `lifecycle.mjs`） | ✅ 已完成（见 §二十 / §二十一） |
+| D5 | 目录重组（core/harness/adapters/app/tests/bench） | ⏸ 挂起 |
+| D6 | 记忆库联动 M2/M4（M1 已于 B7 完成） | ⏸ 挂起 |
 
 ---
 
@@ -146,11 +146,11 @@
 ```
 A  ✅ 全清（A1–A5）
 B  ✅ B0/B1/B2(默认关)/B3/B5/B6(底座)/B7(M1+DSH+G4质量门) ；❌ B4(已否证) ；⏸ B8(冻结待日用后定)
-C  ⏸ C1–C4 冻结待日用体感 ；▶ C5 前端（当前推进项）
-D  ⏸ D1–D6 挂起（后端已封盘）
+C  ⏸ C1–C4 冻结待日用体感 ；✅ C5 前端（v4 极简 UI + Electron v0.2.0 桌面端已交付）
+D  ✅ D1/D2/D4 已完成 ；⏸ D3/D5/D6 挂起
 ```
 
-**测试**：608 项全过（Windows，30 组测试 + `demo.elys`；Linux 需随新模块复跑）
+**测试**：893 项全过（Windows，36 组测试 + `demo.elys`，0 失败；另有 `mcp/` 5 组离线套件全过；Linux 需随新模块复跑）
 **提交**：git 已建基线，改动逐次提交
 
 ---
@@ -164,6 +164,8 @@ D  ⏸ D1–D6 挂起（后端已封盘）
 | 2026-12-09 | 新增 §十三 B8 · 印象点工程（待设计） |
 | 2026-12-12 | 同步 §三 编号表与 §六 状态；五波推进完成（G1/B5/B4/B6/B7-a，新增 §十四–§十八） |
 | 2026-12-13 | 修复 G4（DSH 导入质量门、M1 CLI 入口、召回分层权重），后端封盘，转入 C5 前端（见 §十九） |
+| 2026-12-23 | 后端大重整：D4 拆瘦 `loop.mjs` + D1 流式 + D2 MCP 客户端 + Web 网关（见 §二十） |
+| 2026-12-26 | v4 极简 UI / Electron v0.2.0 桌面端 / 副循环 `lifecycle.mjs` / 结构化多轮投影 / 两阶段循环熔断 / MCP RAG 多语料混合检索收口，全量 893 项测试通过（见 §二十一） |
 
 ---
 
@@ -649,7 +651,7 @@ PRINCIPLES §6.4 无墙自检 → ✅ 无输出
 
 ---
 
-## 十九、后端大重整（2026-12-23）：D4 拆瘦 + D1 流式 + D2 MCP + Web 网关
+## 二十、后端大重整（2026-12-23）：D4 拆瘦 + D1 流式 + D2 MCP + Web 网关
 
 ### 交付清单
 
@@ -685,3 +687,26 @@ git status              → 干净（mcp/ 未跟踪，未触碰）
 - 0 第三方依赖（仅 Node 标准库）
 - 未改 `mcp/`、未重做 `ui/`
 - 测试全部本地 mock（端口 0 / 假子进程），未调真实 API、未跑 bench
+
+---
+
+## 二十一、v4 极简 UI / Electron v0.2.0 桌面端 / 副循环与结构化投影收口（2026-12-26）
+
+### 交付摘要
+
+| 模块 | 内容 | 关键符号 / 路径 |
+|---|---|---|
+| **副循环调度** | 账本一致性孤儿恢复 + 周期/手动巩固与防重入互斥锁，接入 `loop.mjs` 与 `web.mjs` | `lifecycle.mjs`（`Lifecycle`、`createLifecycle`、`recoverOrphans`）；`test-lifecycle.mjs`（32 项） |
+| **沙箱前端联动** | 支持 `none` / `workspace` / `docker` / `bwrap` / `seatbelt` 运行时切换与能力探测，对接顶栏胶囊与设置面板 | `web.mjs`（`makeTools`、`probeSandbox`）、`ui/app.js`（`sandbox-pill`） |
+| **结构化多轮投影** | 默认 `structured` 投影模式：成对 `call`/`ret` 映射为 `assistant.tool_calls` + `tool` 消息，超长参数折叠为静态 `seq#args/<key>` 指针以保护 KV 缓存 | `viewport.mjs`（`projectStructured`、`summarizeCallArgs`）；`test-viewport.mjs`（39 项） |
+| **两阶段循环熔断** | 在保留连续同参硬熔断 `checkCall` 基础上，新增步级多周期重复 / 零进展（`zero_progress`）/ 文本复读（`text_repeat`）先 `warn` 后 `break` 两阶段判定 | `loop-budget.mjs`（`createLoopDetector`）、`reminders.mjs`（`LOOP_WARNING`）；`loop.mjs` 维持 ~295 行（实测 295 行） |
+| **v4 极简 UI & 桌面端 v0.2.0** | Claude Code 风格暗色三区工作台（默认收起左栏与右抽屉、`splitThinking` 流式思维链折叠、`ui/md.js` / `ui/sse.js`）；Electron 桌面壳支持单实例锁、Win11 暗色标题栏叠加、系统托盘与关闭最小化到托盘 | `ui/index.html`、`ui/style.css`、`ui/app.js`、`desktop/main.mjs`、`desktop/preload.cjs`、`desktop/package.json` |
+| **MCP RAG 多语料混合检索** | 基于 Node 内置 `node:sqlite` FTS5 BM25 + 向量 RRF 双路混合检索，支持外部多语料库增量索引与回填 | `mcp/rag-corpus.mjs`、`mcp/rag-index.mjs`、`mcp/rag-embed.mjs`、`mcp/rag-backfill.mjs`、`mcp/rag-tokenize.mjs`、`mcp/elys-mcp.mjs` |
+
+### 全量验证
+
+```
+npm test                → 893 通过 / 0 失败（36 组测试 + demo.elys）
+npm run lint:portable   → ✅ 扫描 49 模块，0 违规；账本无反斜杠路径
+mcp/ 离线测试套件       → test-mcp / test-pulse / test-corpus / test-rag / test-corpus-rag 全部通过
+```

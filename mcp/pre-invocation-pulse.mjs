@@ -14,6 +14,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -21,11 +22,14 @@ const BASE_DIR = process.env.ELYS_MCP_DIR || path.join(HERE, 'ledgers');
 const SESSION_ROOT = process.env.ELYS_SESSION_ROOT || path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
 const CURSOR_FILE = path.join(BASE_DIR, 'window-cursors.json');
 const SESSION_INDEX_FILE = path.join(BASE_DIR, 'sessions-index.json');
+const INDEX_FILE = path.join(BASE_DIR, 'index.sqlite');
+const require = createRequire(import.meta.url);
 
 const MAX_NEW_RECORDS_INLINE = 3;
 const MAX_INLINE_CHARS = 600;
 const MAX_PULSE_CHARS = 900;
-const PEER_TAIL_BYTES = 8192;
+const PEER_CHUNK_BYTES = 16384;
+const PEER_MAX_BYTES = 262144;
 const MAX_PEERS = 3;
 const SUMMARY_CHARS = 30;
 
@@ -92,7 +96,7 @@ function parseLedgerLine(line) {
   const cls = m[2].split('/')[0];
   const rest = m[3];
   const vm = rest.match(/val:s="([\s\S]*)"\s*(?:end\s*)?$/);
-  let text = vm ? vm[1] : '';
+  let text = vm ? vm[1].replace(/\\r\\n|\\n|\\r/g, ' ').replace(/\\"/g, '"').replace(/\\\\/g, '\\') : '';
   let tags = [];
   const tm = text.match(/^\[(?:fact|note)\|ts=\d+\|tags=([^\]]*)\]\s?([\s\S]*)$/);
   if (tm) {
@@ -163,6 +167,8 @@ function stripWrappers(content) {
   t = t.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, ' ');
   const m = t.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
   if (m) t = m[1];
+  t = t.replace(/<USER_SETTINGS_CHANGE[\s\S]*$/g, ' ');
+  t = t.replace(/<ADDITIONAL_METADATA[\s\S]*$/g, ' ');
   t = t.replace(/<[^>]+>/g, ' ');
   return t.replace(/\s+/g, ' ').trim();
 }
@@ -174,25 +180,48 @@ function lastUserExplicit(file) {
   } catch {
     return null;
   }
-  const len = Math.min(PEER_TAIL_BYTES, size);
-  if (len <= 0) return null;
+  if (size <= 0) return null;
+
   let fd;
   try {
     fd = fs.openSync(file, 'r');
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString('utf8').split('\n');
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      try {
-        const j = JSON.parse(line);
-        if (j && j.type === 'USER_INPUT' && j.source === 'USER_EXPLICIT' && typeof j.content === 'string') {
-          return j.content;
-        }
-      } catch {
-        // 被截断的行或非 JSON
+    let window = Math.min(PEER_CHUNK_BYTES, size);
+    while (window > 0) {
+      const start = size - window;
+      const buf = Buffer.alloc(window);
+      let read = 0;
+      while (read < window) {
+        const n = fs.readSync(fd, buf, read, window - read, start + read);
+        if (n <= 0) break;
+        read += n;
       }
+      const data = buf.subarray(0, read);
+      const lines = data.toString('utf8').split('\n');
+      let firstComplete = start === 0;
+      if (!firstComplete) {
+        try {
+          const probe = Buffer.alloc(1);
+          const n = fs.readSync(fd, probe, 0, 1, start - 1);
+          firstComplete = n === 1 && probe[0] === 0x0a;
+        } catch {
+          firstComplete = false;
+        }
+      }
+      if (!firstComplete) lines.shift();
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        try {
+          const j = JSON.parse(line);
+          if (j && j.type === 'USER_INPUT' && j.source === 'USER_EXPLICIT' && typeof j.content === 'string') {
+            return j.content;
+          }
+        } catch {
+          // 被截断的行或非 JSON
+        }
+      }
+      if (start === 0 || window >= PEER_MAX_BYTES) break;
+      window = Math.min(size, PEER_MAX_BYTES, window + PEER_CHUNK_BYTES);
     }
   } catch {
     return null;
@@ -204,7 +233,25 @@ function lastUserExplicit(file) {
   return null;
 }
 
+function sqliteIndexTitle(convId) {
+  if (!fs.existsSync(INDEX_FILE)) return '';
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(INDEX_FILE, { readOnly: true });
+    try {
+      const row = db.prepare('SELECT title FROM sessions WHERE conv_id = ?').get(convId);
+      return row && typeof row.title === 'string' ? row.title : '';
+    } finally {
+      try { db.close(); } catch { /* ignore close errors */ }
+    }
+  } catch {
+    return '';
+  }
+}
+
 function indexTitle(convId) {
+  const sqliteTitle = sqliteIndexTitle(convId);
+  if (sqliteTitle) return sqliteTitle;
   try {
     const j = JSON.parse(fs.readFileSync(SESSION_INDEX_FILE, 'utf8'));
     const t = j?.sessions?.[convId]?.title;
@@ -278,7 +325,7 @@ function computePeerDiff(cursors, conversationId) {
     if (info.size > beforeSize) grown.push({ convId, size: info.size, delta: info.size - beforeSize, mtimeMs: info.mtimeMs });
   }
   grown.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return { snap, grown: grown.slice(0, MAX_PEERS) };
+  return { snap, grown };
 }
 
 function renderPeerDiff(grown) {
@@ -288,6 +335,7 @@ function renderPeerDiff(grown) {
     if (!summary) continue; // 无 USER_EXPLICIT（子代理噪声）→ 跳过
     const kb = (g.delta / 1024).toFixed(1);
     lines.push(`[PEER conv=${g.convId.slice(0, 8)} +${kb}KB latest="${summary}"]`);
+    if (lines.length >= MAX_PEERS) break;
   }
   return lines.join('\n');
 }
@@ -314,9 +362,10 @@ function main() {
 
   if (event === 'Stop') {
     const ledgers = snapshotLedgers();
+    const peers = (cur && cur.peers) ? cur.peers : peersBaseline(snapshotSessions());
     cursors[conversationId] = {
       ledgers,
-      peers: (cur && cur.peers) || {},
+      peers,
     };
     saveCursors(cursors);
     return out({});

@@ -3,51 +3,445 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ELYS</title>
+<title>Elysee</title>
+<link rel="icon" type="image/png" href="/elysee-icon.png">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div id="app">
+<div id="app" class="app">
 
-  <!-- 顶栏 -->
-  <header class="topbar">
-    <div class="brand">ELYS</div>
-    <div class="stats" id="stats">载入中…</div>
-    <div class="search">
-      <input id="q" type="search" placeholder="检索记忆（回车）" autocomplete="off">
+  <!-- 极简顶栏（41px，无缝衔接 Windows 11 原生暗色标题栏叠加） -->
+  <header class="topbar" id="topbar">
+    <div class="topbar-left">
+      <button type="button" class="icon-btn rail-toggle" id="btn-rail" title="切换左侧回合栏" aria-label="切换左侧回合栏">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/></svg>
+      </button>
+      <button type="button" class="brand" id="btn-brand-home" title="Elysee 主页">
+        <img class="brand-crest" src="/elysee-icon.png" alt="" width="20" height="20">
+        <span class="brand-name">Elysee</span>
+      </button>
+
+      <button type="button" class="workspace-pill" id="btn-workspace" title="选择项目工作区文件夹 (Ctrl+O)">
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.8h4.5A1.5 1.5 0 0 1 14 6.3v5.7a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5z"/></svg>
+        <span id="workspace-name">workspace</span>
+      </button>
+
+      <div class="selector-group">
+        <label class="sr-only" for="ledger-select">账本</label>
+        <select id="ledger-select" class="ghost-select" title="切换活跃账本"></select>
+        <button type="button" class="icon-btn xs" id="btn-new-ledger" title="新建账本" aria-label="新建账本">+</button>
+      </div>
+    </div>
+
+    <div class="topbar-center"></div>
+
+    <div class="topbar-right">
+      <div class="search-wrap" title="检索记忆召回 (Ctrl+K)">
+        <svg class="search-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+        <input id="q" type="search" placeholder="检索记忆…" autocomplete="off" spellcheck="false">
+      </div>
+      <button type="button" class="sandbox-pill" id="sandbox-pill" title="点击切换沙箱模式（工作区隔离 / 关闭 / 容器）">
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.5l5.5 2.2v4.1c0 3.3-2.3 5.5-5.5 6.7-3.2-1.2-5.5-3.4-5.5-6.7V3.7L8 1.5z"/></svg>
+        <span id="sandbox-label">沙箱: workspace</span>
+      </button>
+      <button type="button" class="model-pill" id="model-pill" title="点击打开模型、沙箱、副循环与审批设置">
+        <span class="status-dot" id="key-dot"></span>
+        <span id="model-name">—</span>
+      </button>
+      <button type="button" class="icon-btn" id="btn-sidechat" title="侧边支线问答 (Ctrl+;)" aria-label="侧边支线问答">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5h11v7h-5l-3 2.5v-2.5h-3z"/></svg>
+      </button>
+      <button type="button" class="icon-btn drawer-toggle" id="btn-drawer" title="切换右侧工作台检视面板" aria-label="切换右侧检视面板">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/></svg>
+      </button>
     </div>
   </header>
 
-  <!-- 主区：左回合列表 / 右详情 -->
-  <main class="split">
-    <aside class="list" id="turns">
-      <div class="list-empty">载入回合…</div>
+  <!-- 主工作区：左回合时间线 / 中舞台(+侧边支线) / 右检视抽屉（默认均收起） -->
+  <div class="workspace rail-closed drawer-closed" id="workspace">
+
+    <!-- 左侧栏：账本概览 + 回合索引 -->
+    <aside class="rail" id="rail" aria-label="回合时间线">
+      <div class="rail-summary" id="rail-summary">
+        <div class="metric"><span class="metric-label">seq</span><b class="metric-val" id="m-seq">0</b></div>
+        <div class="metric"><span class="metric-label">回合</span><b class="metric-val" id="m-turns">0</b></div>
+        <div class="metric"><span class="metric-label">调用</span><b class="metric-val" id="m-calls">0</b></div>
+        <div class="metric"><span class="metric-label">语义</span><b class="metric-val" id="m-sem">0</b></div>
+      </div>
+
+      <div class="rail-filter">
+        <input id="turn-filter" type="search" placeholder="筛选回合 / 工具名…" autocomplete="off" spellcheck="false">
+      </div>
+
+      <div class="turn-list" id="turns">
+        <div class="empty-note">载入回合中…</div>
+      </div>
+
+      <div class="rail-footer">
+        <button type="button" class="ghost-btn" id="btn-refresh" title="重新同步账本与工作区">刷新</button>
+        <button type="button" class="ghost-btn" id="btn-jump-bottom" title="跳到最新对话">最新</button>
+      </div>
     </aside>
 
-    <section class="detail" id="detail">
-      <div class="detail-empty">
-        <h1>还没有选中回合</h1>
-        <p>左侧点一个回合看详情；上方搜索框可以试召回。</p>
+    <!-- 中央舞台 -->
+    <main class="stage" id="stage">
+      <!-- 极轻透明视图切换条 -->
+      <div class="stage-bar">
+        <div class="view-tabs" role="tablist" aria-label="工作视图">
+          <button type="button" class="tab" role="tab" data-view="home" aria-selected="false">主页</button>
+          <button type="button" class="tab active" role="tab" data-view="chat" aria-selected="true">对话</button>
+          <button type="button" class="tab" role="tab" data-view="audit" aria-selected="false">审计</button>
+          <button type="button" class="tab" role="tab" data-view="recall" aria-selected="false">召回</button>
+        </div>
+        <div class="stage-meta" id="stage-meta"></div>
       </div>
-    </section>
-  </main>
 
-  <!-- 输入区 -->
-  <form class="composer" id="composer">
-    <textarea id="say" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
-    <button id="send" type="submit">发送</button>
-    <span class="cstatus" id="cstatus"></span>
-  </form>
+      <!-- 视图 0：极简凯尔特圣印主页 -->
+      <section class="stage-view" id="view-home" aria-label="Elysee 主页">
+        <div class="sanctuary">
+          <img class="triquetra-emblem" src="/elysee-crest.png" alt="Elysee 凯尔特三角" width="82" height="82">
+          <img class="home-signature" src="/elysee-wordmark.png" alt="Elysee" height="42">
+          <div class="home-status-line" id="home-status-line">
+            <button type="button" class="home-meta-btn" id="home-btn-workspace" title="点击切换工作区 (Ctrl+O)">
+              <span id="home-workspace-name">workspace</span>
+            </button>
+            <span class="hm-sep" aria-hidden="true">·</span>
+            <button type="button" class="home-meta-btn" id="home-btn-ledger" title="点击查看账本与记录">
+              <span id="home-ledger-name">main.elys</span>
+              <span class="hm-muted" id="home-turns-count">0 轮</span>
+            </button>
+            <span class="hm-sep" aria-hidden="true">·</span>
+            <button type="button" class="home-meta-btn" id="home-btn-sandbox" title="点击调整沙箱与模型设置">
+              <span id="home-sandbox-badge">沙箱: workspace</span>
+            </button>
+          </div>
+        </div>
+      </section>
 
-  <!-- 底栏 -->
-  <footer class="bottom">
-    <span id="file">—</span>
+      <!-- 视图 1：实时流式对话流 -->
+      <section class="stage-view active" id="view-chat" aria-label="对话流">
+        <div class="chat-feed" id="chat-feed"></div>
+      </section>
+
+      <!-- 视图 2：单回合深度审计 -->
+      <section class="stage-view" id="view-audit" aria-label="回合审计">
+        <div class="audit-pane" id="audit-pane">
+          <div class="empty-note">在左侧选择一个回合，查看完整工具入参、工件指针与事件轨迹。</div>
+        </div>
+      </section>
+
+      <!-- 视图 3：四线记忆召回检视 -->
+      <section class="stage-view" id="view-recall" aria-label="记忆召回">
+        <div class="recall-toolbar">
+          <input id="recall-q" type="search" placeholder="输入关键词或问题测试四线召回（E 实体 / R 关系 / T 时间 / X 文本）…" autocomplete="off">
+          <label class="budget-wrap" for="recall-budget">
+            <span>预算</span>
+            <select id="recall-budget" class="pill-select">
+              <option value="250">250 tok</option>
+              <option value="400" selected>400 tok</option>
+              <option value="800">800 tok</option>
+              <option value="1600">1600 tok</option>
+            </select>
+          </label>
+          <button type="button" class="primary-btn" id="btn-recall-run">召回</button>
+        </div>
+        <div class="recall-results" id="recall-results">
+          <div class="empty-note">输入查询词以检索语义节点与历史记忆，命中条目可展开原始依据。</div>
+        </div>
+      </section>
+
+      <!-- 居中悬浮大输入框（Claude Code 风格） -->
+      <form class="composer" id="composer">
+        <div class="composer-box">
+          <textarea id="say" rows="1" placeholder="向 Elysee 发送消息…（Enter 发送，Shift+Enter 换行）"></textarea>
+          <div class="composer-bar">
+            <div class="composer-info">
+              <div class="composer-branch-ctrl">
+                <svg class="branch-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="2"/><circle cx="11.5" cy="5.5" r="2"/><circle cx="4.5" cy="12.5" r="2"/><path d="M4.5 5.5v5M11.5 7.5c0 2.5-3 2.5-7 3"/></svg>
+                <label class="sr-only" for="branch-select">分支</label>
+                <select id="branch-select" class="composer-select" title="切换活跃分支"></select>
+                <button type="button" class="icon-btn xs" id="btn-fork-head" title="从当前位置开新分支" aria-label="开新分支">
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3v10M5 8h5a2 2 0 0 1 2 2v3M10 11l2 2 2-2"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="composer-actions">
+              <span class="cstatus" id="cstatus">就绪</span>
+              <button type="button" class="danger-btn sm hidden" id="btn-abort">停止</button>
+              <button type="submit" class="send-btn" id="send" title="发送 (Enter)" aria-label="发送">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </form>
+
+      <!-- 主页快捷起手胶囊（仅主页视图下显隐，紧接输入框下方） -->
+      <div class="home-prompts" id="home-prompts">
+        <button type="button" class="prompt-chip" data-prompt="梳理当前工作区的核心目录结构和关键入口文件。">巡检工作区结构</button>
+        <button type="button" class="prompt-chip" data-prompt="结合当前账本的规则与历史记忆，总结我们最近推进到的进度与待办事项。">总结近期账本进度</button>
+        <button type="button" class="prompt-chip" data-prompt="检查当前 Git 变更，先给风险结论再逐文件点评。">审查 Git 变更</button>
+      </div>
+
+      <!-- 侧边支线问答悬浮面板（Ctrl+; Side Chat） -->
+      <section class="sidechat hidden" id="sidechat" aria-label="侧边支线问答">
+        <div class="sidechat-head">
+          <div class="sidechat-title">
+            <span>支线问答</span>
+            <span class="badge warn" id="sidechat-branch">未分叉</span>
+          </div>
+          <div class="sidechat-actions">
+            <button type="button" class="text-btn" id="btn-sidechat-new" title="从当前主线最新 seq 另开一条新支线">新支线</button>
+            <button type="button" class="text-btn hidden" id="btn-sidechat-promote" title="在主工作台切入该支线">切为主视图</button>
+            <button type="button" class="icon-btn" id="btn-sidechat-close" aria-label="关闭支线">&times;</button>
+          </div>
+        </div>
+        <div class="sidechat-hint">从当前主线上下文自动分叉独立 B6 分支提问，不污染主线程。</div>
+        <div class="sidechat-feed" id="sidechat-feed">
+          <div class="empty-note">输入临时问题（例如“解释某个函数”或“换种方案推演”），发送时自动分叉并流式作答。</div>
+        </div>
+        <form class="sidechat-form" id="sidechat-form">
+          <textarea id="sidechat-input" rows="2" placeholder="支线提问… (Enter 发送，Esc 关闭)"></textarea>
+          <div class="sidechat-bar">
+            <span class="cstatus" id="sidechat-status">Ctrl+; 随时开关</span>
+            <button type="button" class="danger-btn sm hidden" id="sidechat-abort">停止</button>
+            <button type="submit" class="primary-btn sm" id="sidechat-send">提问</button>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <!-- 右侧检视抽屉：文件 / Diff(默认) / 规则 / 画像 / 记忆 / 分支 / 账本 -->
+    <aside class="drawer" id="drawer" aria-label="工作台检视面板">
+      <nav class="drawer-tabs" role="tablist" aria-label="检视维度">
+        <button type="button" class="dtab" data-tab="files">文件</button>
+        <button type="button" class="dtab active" data-tab="diff">Diff <span class="count" id="c-diff">0</span></button>
+        <button type="button" class="dtab" data-tab="rules">规则 <span class="count" id="c-rules">0</span></button>
+        <button type="button" class="dtab" data-tab="profile">画像 <span class="count" id="c-profile">0</span></button>
+        <button type="button" class="dtab" data-tab="memory">记忆 <span class="count" id="c-memory">0</span></button>
+        <button type="button" class="dtab" data-tab="branches">分支 <span class="count" id="c-branches">0</span></button>
+        <button type="button" class="dtab" data-tab="ledger">账本</button>
+      </nav>
+
+      <!-- Tab: 工作区文件树 -->
+      <div class="drawer-panel" id="panel-files">
+        <div class="panel-head-row">
+          <div>
+            <h2>工作区文件</h2>
+            <p class="panel-sub mono-trunc" id="files-root">—</p>
+          </div>
+          <div class="panel-head-btns">
+            <button type="button" class="ghost-btn" id="btn-files-pick">换目录</button>
+            <button type="button" class="ghost-btn" id="btn-files-reload">刷新</button>
+          </div>
+        </div>
+        <div class="file-tree" id="file-tree">
+          <div class="empty-note">载入目录中…</div>
+        </div>
+      </div>
+
+      <!-- Tab: Git Diff 检视（默认激活） -->
+      <div class="drawer-panel active" id="panel-diff">
+        <div class="panel-head-row">
+          <div>
+            <h2>Git 变更检视</h2>
+            <p class="panel-sub" id="git-meta">检查仓库状态…</p>
+          </div>
+          <div class="panel-head-btns">
+            <button type="button" class="ghost-btn" id="btn-diff-reload">刷新</button>
+          </div>
+        </div>
+        <div class="panel-list" id="diff-files"></div>
+        <div class="diff-viewer hidden" id="diff-viewer">
+          <div class="diff-viewer-head">
+            <span class="mono-trunc" id="diff-file-title">—</span>
+            <button type="button" class="text-btn" id="btn-diff-expand">宽屏查看</button>
+          </div>
+          <div class="diff-lines" id="diff-lines"></div>
+        </div>
+      </div>
+
+      <!-- Tab: 规则（人写层） -->
+      <div class="drawer-panel" id="panel-rules">
+        <div class="panel-head">
+          <h2>人写层规则</h2>
+          <p class="panel-sub">置顶注入上下文，修改通过 supersedes 追加覆盖，不改写历史。</p>
+        </div>
+        <form class="mini-form" id="form-rule">
+          <input type="hidden" id="rule-edit-id" value="">
+          <div class="edit-banner hidden" id="rule-edit-banner">
+            <span id="rule-edit-label">覆盖规则</span>
+            <button type="button" class="text-btn" id="rule-edit-cancel">取消</button>
+          </div>
+          <textarea id="rule-val" rows="2" placeholder="输入硬性规则，例如：回答先给结论再给细节…"></textarea>
+          <div class="form-row">
+            <select id="rule-scope" class="pill-select" title="作用域">
+              <option value="global">global</option>
+              <option value="project">project</option>
+              <option value="task">task</option>
+            </select>
+            <label class="num-wrap" title="优先级（整数，越大越靠前）">
+              <span>P</span>
+              <input id="rule-priority" type="number" value="5" min="0" max="99">
+            </label>
+            <button type="submit" class="primary-btn sm" id="rule-submit">写入规则</button>
+          </div>
+        </form>
+        <div class="panel-list" id="rules-list"></div>
+      </div>
+
+      <!-- Tab: 画像（三级权重） -->
+      <div class="drawer-panel" id="panel-profile">
+        <div class="panel-head">
+          <h2>用户画像</h2>
+          <p class="panel-sub">0 仅记录 · 1 可参考背景 · 2 必须遵循。随时一键切换权重。</p>
+        </div>
+        <form class="mini-form" id="form-profile">
+          <input type="hidden" id="prof-edit-id" value="">
+          <div class="edit-banner hidden" id="prof-edit-banner">
+            <span id="prof-edit-label">覆盖画像</span>
+            <button type="button" class="text-btn" id="prof-edit-cancel">取消</button>
+          </div>
+          <textarea id="prof-val" rows="2" placeholder="记录偏好或背景，例如：偏好暗色低噪排版…"></textarea>
+          <div class="form-row">
+            <input id="prof-topic" type="text" class="text-input" placeholder="主题 (general)" value="general">
+            <select id="prof-level" class="pill-select" title="权重级别">
+              <option value="0">0 仅记录</option>
+              <option value="1" selected>1 可参考</option>
+              <option value="2">2 必须遵循</option>
+            </select>
+            <button type="submit" class="primary-btn sm" id="prof-submit">写入画像</button>
+          </div>
+        </form>
+        <div class="panel-list" id="profile-list"></div>
+      </div>
+
+      <!-- Tab: 记忆巩固与副循环状态 -->
+      <div class="drawer-panel" id="panel-memory">
+        <div class="panel-head">
+          <h2>副循环 · 记忆巩固与自愈</h2>
+          <p class="panel-sub">独立于主循环的后台维护：情景归纳巩固与崩溃孤儿调用修复。</p>
+        </div>
+        <div class="conso-card">
+          <div class="conso-stats">
+            <span>待巩固 <b id="mem-pending">0</b></span>
+            <span>实体 <b id="mem-ents">0</b></span>
+            <span>关系 <b id="mem-rels">0</b></span>
+          </div>
+          <div class="conso-actions">
+            <button type="button" class="ghost-btn" id="btn-recover" title="扫描并修复账本中未闭合的崩溃孤儿调用">孤儿巡检</button>
+            <button type="button" class="primary-btn sm" id="btn-consolidate">执行巩固</button>
+          </div>
+        </div>
+        <div class="lifecycle-strip" id="lifecycle-strip">副循环：待命</div>
+        <div class="panel-section-title">语义节点</div>
+        <div class="panel-list" id="sem-list"></div>
+        <div class="panel-section-title">实体与关系</div>
+        <div class="entity-cloud" id="ent-list"></div>
+      </div>
+
+      <!-- Tab: 分支树管理 -->
+      <div class="drawer-panel" id="panel-branches">
+        <div class="panel-head">
+          <h2>账本分支</h2>
+          <p class="panel-sub">单文件树化：从任意 seq 分叉探索，不影响主线记录。</p>
+        </div>
+        <form class="mini-form" id="form-fork">
+          <div class="form-row">
+            <input id="fork-name" type="text" class="text-input" placeholder="新分支名，如 exp-1">
+            <input id="fork-seq" type="number" class="num-input" placeholder="seq (可选)" min="0">
+          </div>
+          <div class="form-row">
+            <label class="check-wrap">
+              <input id="fork-switch" type="checkbox" checked>
+              <span>创建后立即切换</span>
+            </label>
+            <button type="submit" class="primary-btn sm">创建分叉</button>
+          </div>
+        </form>
+        <div class="panel-list" id="branches-list"></div>
+      </div>
+
+      <!-- Tab: 原始 ELYS 账本流 -->
+      <div class="drawer-panel" id="panel-ledger">
+        <div class="panel-head">
+          <h2>原始 ELYS 记录</h2>
+          <p class="panel-sub">elys/1 只追加原始日志，按分类筛选与增量查看。</p>
+        </div>
+        <div class="ledger-controls">
+          <select id="rec-cls" class="pill-select">
+            <option value="">全部分类</option>
+            <option value="msg">msg 回合</option>
+            <option value="note">note 文本/语义</option>
+            <option value="call">call 调用</option>
+            <option value="ret">ret 返回</option>
+            <option value="art">art 工件</option>
+            <option value="ev">ev 事件</option>
+            <option value="rule">rule 规则</option>
+            <option value="prof">prof 画像</option>
+            <option value="ent">ent 实体</option>
+            <option value="rel">rel 关系</option>
+          </select>
+          <input id="rec-since" type="number" class="num-input" placeholder="起始 seq" min="0">
+          <button type="button" class="ghost-btn" id="btn-rec-load">载入</button>
+        </div>
+        <div class="panel-list mono-list" id="records-list"></div>
+      </div>
+    </aside>
+
+  </div>
+
+  <!-- 隐藏的老式底栏（保留节点供 JS 引用，样式设 display: none 释放画布空间） -->
+  <footer class="bottom" id="bottombar">
+    <span class="bottom-file" id="file">—</span>
+    <span class="bottom-sep" aria-hidden="true">·</span>
+    <span id="bottom-stats">—</span>
     <span class="grow"></span>
-    <a href="/api/export?format=jsonl" download>导出 jsonl</a>
-    <a href="/api/export?format=ft" download>导出微调样本</a>
+    <a class="bottom-link" href="/api/export?format=jsonl" download>导出 jsonl</a>
+    <a class="bottom-link" href="/api/export?format=ft" download>导出微调样本</a>
   </footer>
 
 </div>
-<script src="/app.js"></script>
+
+<!-- 通用模态框 -->
+<div class="modal-backdrop hidden" id="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="modal" id="modal-card">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <h3 id="modal-title">检视</h3>
+        <span class="modal-sub" id="modal-sub"></span>
+      </div>
+      <div class="modal-head-actions" id="modal-actions"></div>
+      <button type="button" class="icon-btn" id="modal-close" aria-label="关闭">&times;</button>
+    </div>
+    <div class="modal-body" id="modal-body"></div>
+  </div>
+</div>
+
+<!-- 破坏性/命令执行人工审批弹窗 -->
+<div class="modal-backdrop hidden" id="approval-backdrop" role="alertdialog" aria-modal="true" aria-labelledby="approval-title">
+  <div class="modal approval-modal">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <h3 id="approval-title">工具执行需要人工审批</h3>
+        <span class="modal-sub" id="approval-sub">—</span>
+      </div>
+      <span class="badge warn">审批闸门</span>
+    </div>
+    <div class="modal-body">
+      <div class="approval-meta" id="approval-meta"></div>
+      <pre class="modal-pre" id="approval-args"></pre>
+      <div class="modal-foot">
+        <button type="button" class="danger-btn" id="btn-approve-deny">拒绝执行</button>
+        <button type="button" class="primary-btn" id="btn-approve-allow">允许执行</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 显形提示栈 -->
+<div class="toast-stack" id="toasts" aria-live="polite"></div>
+
+<script type="module" src="/app.js"></script>
 </body>
 </html>

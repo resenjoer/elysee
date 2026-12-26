@@ -30,15 +30,22 @@ console.log('\n[2] 提示词接进循环\n')
   const st = ElysStore.create(DIR + '/p.elys')
   st.append({ cls: 'rule', id: 'r1', val: '先给结论', scope: 'global' })
   st.append({ cls: 'msg', id: 't1', role: 'user' })
+  st.append({ cls: 'note', in: 't1', role: 'user', val: '测试当前用户消息' })
   const loop = new Loop({ store: st, model: { complete: async () => ({ text: 'ok' }) }, tools: {}, artifactDir: DIR + '/a' })
   const msgs = loop.buildMessages('t1', '测试')
   const c = msgs[0].content
-  ok('提示词出现在 system 里', c.includes('【我是谁】'), c.slice(0, 60))
-  ok('提示词在规则之前', c.indexOf('【我是谁】') < c.indexOf('【规则】'))
-  ok('规则在近期上下文之前', c.indexOf('【规则】') < c.indexOf('【近期上下文】'))
+  const allText = msgs.map((m) => m.content || '').join('\n')
+  ok('提示词出现在 system 里', msgs[0].role === 'system' && c.includes('【我是谁】'), c.slice(0, 60))
+  ok('提示词在规则之前', c.includes('【规则】') && c.indexOf('【我是谁】') < c.indexOf('【规则】'))
+  ok('规则在当前用户消息之前', allText.indexOf('【规则】') < allText.indexOf('测试当前用户消息'))
+
+  const loopProse = new Loop({ store: st, model: { complete: async () => ({ text: 'ok' }) }, tools: {}, artifactDir: DIR + '/a', budget: { projectionFormat: 'prose' } })
+  const proseMsgs = loopProse.buildMessages('t1', '测试')
+  ok('prose 模式保留单条散文且规则在近期上下文之前',
+    proseMsgs.length === 1 && proseMsgs[0].content.indexOf('【规则】') < proseMsgs[0].content.indexOf('【近期上下文】'))
 
   const loop2 = new Loop({ store: st, model: { complete: async () => ({ text: 'ok' }) }, tools: {}, artifactDir: DIR + '/a', budget: { prompt: false } })
-  ok('可关闭提示词', !loop2.buildMessages('t1', 'x')[0].content.includes('【你是谁】'))
+  ok('可关闭提示词', !loop2.buildMessages('t1', 'x')[0].content.includes('【我是谁】'))
   st.close()
 }
 

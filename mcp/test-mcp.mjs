@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -16,7 +17,12 @@ const sessionRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'elys-mcp-sessions-'))
 
 const child = spawn(process.execPath, [SERVER], {
   cwd: HERE,
-  env: { ...process.env, ELYS_MCP_DIR: dataDir, ELYS_SESSION_ROOT: sessionRoot },
+  env: {
+    ...process.env,
+    ELYS_MCP_DIR: dataDir,
+    ELYS_SESSION_ROOT: sessionRoot,
+    ELYS_EMBED_MODE: 'off',
+  },
   stdio: ['pipe', 'pipe', 'pipe'],
 });
 
@@ -118,6 +124,15 @@ function transcriptFile(convId) {
   return path.join(sessionRoot, convId, '.system_generated', 'logs', 'transcript.jsonl');
 }
 
+function readIndex(fn) {
+  const db = new DatabaseSync(path.join(dataDir, 'index.sqlite'), { readOnly: true });
+  try {
+    return fn(db);
+  } finally {
+    db.close();
+  }
+}
+
 function writeTranscript(convId, content) {
   const file = transcriptFile(convId);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -136,7 +151,7 @@ async function runTests() {
     clientInfo: { name: 'test-mcp', version: '1.0.0' },
   });
   assert.equal(initialized.serverInfo.name, 'elysee-memory');
-  assert.equal(initialized.serverInfo.version, '2.2.0');
+  assert.equal(initialized.serverInfo.version, '3.1.0');
   notify('notifications/initialized');
 
   const pong = await request('ping', {});
@@ -149,8 +164,13 @@ async function runTests() {
   const actionEnum = listed.tools[0].inputSchema.properties.action.enum;
   assert.ok(actionEnum.includes('session_list'));
   assert.ok(actionEnum.includes('session_slice'));
+  assert.ok(actionEnum.includes('corpus_list'));
+  assert.ok(actionEnum.includes('corpus_slice'));
+  assert.ok(actionEnum.includes('corpus_sync'));
   assert.ok(listed.tools[0].inputSchema.properties.limit);
   assert.ok(listed.tools[0].inputSchema.properties.conv_id);
+  assert.ok(listed.tools[0].inputSchema.properties.query);
+  assert.match(listed.tools[0].inputSchema.properties.namespace.pattern, /\*/);
   console.error('PASS 1/7 initialize + tools/list');
 
   for (let i = 1; i <= 10; i += 1) {
@@ -195,6 +215,17 @@ async function runTests() {
   assert.deepEqual(tagSeqs, [5]);
   console.error('PASS 3/7 slice order + context + isolation');
 
+  const factOnly = await callOk({
+    action: 'slice',
+    namespace: 'tech',
+    keywords: ['第5条'],
+    radius: 2,
+    only_fact: true,
+  });
+  const factSeqs = [...factOnly.matchAll(/#(\d+)\b/g)].map((m) => Number(m[1]));
+  assert.deepEqual(factSeqs, [3, 5, 7]);
+  console.error('PASS 3.5/7 slice only_fact context');
+
   await callOk({
     action: 'commit_state',
     namespace: 'tech',
@@ -237,6 +268,20 @@ async function runTests() {
   assert.ok(fs.existsSync(path.join(dataDir, 'chat.elys')));
   const chatState = await callOk({ action: 'read_state', namespace: 'chat' });
   assert.ok(chatState.includes('聊天记录-不应进入tech'));
+
+  await callOk({ action: 'append', namespace: 'chat', text: '跨库共同词', kind: 'fact' });
+  await callOk({ action: 'append', namespace: 'tech', text: '跨库共同词', kind: 'fact' });
+  const crossNsText = await callOk({
+    action: 'slice',
+    keywords: ['跨库共同词'],
+    radius: 0,
+  });
+  assert.ok(crossNsText.includes('[tech]'), `应带 tech 分组头: ${crossNsText}`);
+  assert.ok(crossNsText.includes('[chat]'), `应带 chat 分组头: ${crossNsText}`);
+  assert.ok(crossNsText.includes('跨库共同词'));
+  assert.ok(crossNsText.includes('#11'));
+  assert.ok(crossNsText.includes('#2'));
+  console.error('PASS 5.5/7 cross-namespace slice');
 
   // ---- 6/7: read-only session transcript index ----
   const alphaPartial = JSON.stringify({
@@ -343,14 +388,35 @@ async function runTests() {
     ),
   );
 
-  const indexFile = path.join(dataDir, 'sessions-index.json');
-  const indexRaw1 = fs.readFileSync(indexFile, 'utf8');
-  const index1 = JSON.parse(indexRaw1);
-  assert.equal(index1.version, 1);
-  assert.equal(index1.sessions.conv_alpha.title, 'Alpha first question');
-  assert.equal(index1.sessions.conv_alpha.turns.length, 4);
-  assert.ok(index1.sessions.conv_alpha.nextOffset < fs.statSync(alphaFile).size);
-  assert.ok(!indexRaw1.includes('Alpha keyword 蝴蝶'));
+  const indexFile = path.join(dataDir, 'index.sqlite');
+  const index1 = readIndex((db) =>
+    db.prepare('SELECT * FROM sessions WHERE conv_id = ?').get('conv_alpha'),
+  );
+  assert.ok(index1);
+  assert.equal(index1.title, 'Alpha first question');
+  assert.equal(index1.turn_count, 4);
+  assert.ok(index1.next_offset < fs.statSync(alphaFile).size);
+  assert.equal(
+    Number(
+      readIndex((db) =>
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM chunks WHERE source_type = 'session' AND source_key = ?",
+          )
+          .get('conv_alpha').count,
+      ),
+    ),
+    4,
+  );
+  const storedAlpha = readIndex((db) =>
+    db
+      .prepare(
+        "SELECT text FROM chunks WHERE source_type = 'session' AND source_key = ? ORDER BY item_seq",
+      )
+      .all('conv_alpha'),
+  );
+  assert.ok(storedAlpha.some((row) => row.text === 'Alpha keyword 蝴蝶 shared-token'));
+  assert.ok(!fs.existsSync(path.join(dataDir, 'sessions-index.json')));
 
   const alphaSlice = await callOk({
     action: 'session_slice',
@@ -380,7 +446,8 @@ async function runTests() {
   });
   const betaPos = crossSlice.indexOf('[session:conv_beta');
   const alphaPos = crossSlice.indexOf('[session:conv_alpha');
-  assert.ok(betaPos >= 0 && alphaPos > betaPos);
+  // v3 起跨会话语义改为按相关度排序，顺序会随访问计数等因子变化；两场都应返回。
+  assert.ok(betaPos >= 0 && alphaPos >= 0);
   assert.ok(crossSlice.includes('#3 user: Beta follow up shared-token'));
   assert.ok(crossSlice.includes('#4 user: Alpha keyword 蝴蝶 shared-token'));
 
@@ -406,10 +473,12 @@ async function runTests() {
   assert.ok(incrementSlice.includes('#6 assistant: Alpha tail answer'));
   assert.ok(incrementSlice.includes('#7 user: Alpha incremental marker'));
 
-  const index2 = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
-  assert.equal(index2.sessions.conv_alpha.turns.length, 6);
-  assert.equal(index2.sessions.conv_alpha.nextOffset, fs.statSync(alphaFile).size);
-  assert.equal(index2.sessions.conv_alpha.title, 'Alpha first question');
+  const index2 = readIndex((db) =>
+    db.prepare('SELECT * FROM sessions WHERE conv_id = ?').get('conv_alpha'),
+  );
+  assert.equal(index2.turn_count, 6);
+  assert.equal(index2.next_offset, fs.statSync(alphaFile).size);
+  assert.equal(index2.title, 'Alpha first question');
 
   fs.rmSync(path.join(sessionRoot, 'conv_beta'), { recursive: true, force: true });
   const finalList = await callOk({ action: 'session_list', limit: 10 });
@@ -417,8 +486,22 @@ async function runTests() {
   assert.ok(!finalList.includes('conv_beta'));
   assert.ok(finalList.includes('turns=6'));
   assert.ok(finalList.includes('Alpha first question'));
-  const index3 = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
-  assert.equal(index3.sessions.conv_beta, undefined);
+  const index3 = readIndex((db) =>
+    db.prepare('SELECT * FROM sessions WHERE conv_id = ?').get('conv_beta'),
+  );
+  assert.equal(index3, undefined);
+  assert.equal(
+    Number(
+      readIndex((db) =>
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM chunks WHERE source_type = 'session' AND source_key = ?",
+          )
+          .get('conv_beta').count,
+      ),
+    ),
+    0,
+  );
   console.error('PASS 6/7 session index');
 
   // ---- 6.5/7: v2.2 newest_first + title cleanup ----

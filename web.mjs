@@ -11,17 +11,20 @@ import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { execFile } from 'node:child_process'
 import { ElysStore } from './store.mjs'
-import { buildIndex, recall } from './recall.mjs'
-import { listRules } from './rules.mjs'
+import { buildIndex, recall, expand } from './recall.mjs'
+import { listRules, addRule } from './rules.mjs'
 import { listProfile } from './profile.mjs'
 import { toJsonl, toFinetune } from './export.mjs'
 import { Loop } from './loop.mjs'
-import { OpenAICompatAdapter } from './adapter.mjs'
+import { OpenAICompatAdapter, resolveKey } from './adapter.mjs'
 import { makeShellTool } from './shell.mjs'
-import { isInside } from './sandbox.mjs'
-import { fork, forkPointOf } from './branch.mjs'
-import { consolidate } from './consolidate.mjs'
+import { isInside, BACKENDS, probeSandbox, makeRunner } from './sandbox.mjs'
+import { fork, forkPointOf, visible, ownRecords } from './branch.mjs'
+import { pendingRecords } from './consolidate.mjs'
+import { createLifecycle } from './lifecycle.mjs'
+import { resolveStored } from './paths.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const UI_DIR = path.join(HERE, 'ui')
@@ -29,8 +32,11 @@ const UI_DIR = path.join(HERE, 'ui')
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.png': 'image/png',
   '.json': 'application/json; charset=utf-8',
 }
 
@@ -44,26 +50,47 @@ export function buildTurns(records) {
 
   for (const r of records) {
     if (r.cls === 'msg' && r.role === 'user') {
-      cur = { id: r.id, seq: r.seq, user: '', assistant: '', calls: [], stop: '', events: [] }
+      cur = {
+        id: r.id,
+        seq: r.seq,
+        branch: r.br || 'main',
+        lastSeq: r.seq,
+        user: '',
+        assistant: '',
+        calls: [],
+        stop: '',
+        events: [],
+      }
       turns.push(cur)
       continue
     }
     if (!cur) continue
 
     if (r.cls === 'note' && r.in === cur.id) {
+      cur.lastSeq = Math.max(cur.lastSeq, r.seq)
       if (r.role === 'user') cur.user += (cur.user ? '\n' : '') + String(r.val || '')
       else cur.assistant += (cur.assistant ? '\n' : '') + String(r.val || '')
     } else if (r.cls === 'call' && r.in === cur.id) {
+      cur.lastSeq = Math.max(cur.lastSeq, r.seq)
       const c = { id: r.id, tool: r.tool, args: r.args ?? {}, seq: r.seq, status: 'pending', result: '', ref: null, ms: null }
       cur.calls.push(c)
       calls.set(r.id, c)
     } else if (r.cls === 'ret') {
       const c = calls.get(r.of)
-      if (c) { c.status = r.status; c.result = String(r.val || ''); c.ref = r.ref || null }
+      if (c) {
+        c.status = r.status
+        c.result = String(r.val || '')
+        c.ref = r.ref || null
+        cur.lastSeq = Math.max(cur.lastSeq, r.seq)
+      }
     } else if (r.cls === 'ev' && String(r.id || '').startsWith('turn-end-')) {
       cur.stop = String(r.detail || '')
+      cur.lastSeq = Math.max(cur.lastSeq, r.seq)
     } else if (r.cls === 'ev' && cur) {
       cur.events.push({ kind: r.kind, src: r.src, detail: r.detail })
+      if (r.src === 'loop' || r.src === 'model' || r.in === cur.id) {
+        cur.lastSeq = Math.max(cur.lastSeq, r.seq)
+      }
     }
   }
   return turns
@@ -99,32 +126,144 @@ function readBody(req) {
   })
 }
 
-function makeTools(workspace) {
+const APPROVAL_MODES = new Set(['ask_exec', 'ask_destructive', 'auto'])
+const FS_SKIP = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'dist', '.next'])
+const FS_MAX_ITEMS = 400
+const FS_MAX_CHARS = 64000
+const GIT_MAX_DIFF = 80000
+
+export function maskKey(k) {
+  const s = String(k || '').trim()
+  if (!s) return ''
+  if (s.length <= 6) return '****'
+  const prefix = s.startsWith('sk-') ? 'sk-' : ''
+  return `${prefix}****${s.slice(-4)}`
+}
+
+function execFileAsync(bin, args, opts) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, opts, (err, stdout, stderr) => {
+      if (err) {
+        err.stdout = stdout
+        err.stderr = stderr
+        return reject(err)
+      }
+      resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') })
+    })
+  })
+}
+
+function makeTools(workspace, approvalMode = 'ask_exec', sandboxBackend = 'workspace') {
+  const unrestricted = sandboxBackend === 'none'
+  let execTool
+  if (sandboxBackend === 'none') {
+    const shellTool = makeShellTool({ workspace, mode: 'full' })
+    execTool = approvalMode === 'auto'
+      ? { ...shellTool, effects: 'write' }
+      : { ...shellTool, effects: 'destructive' }
+  } else if (sandboxBackend === 'workspace') {
+    const shellTool = makeShellTool({ workspace, mode: 'workspace' })
+    execTool = approvalMode === 'ask_exec'
+      ? { ...shellTool, effects: 'destructive' }
+      : shellTool
+  } else if (sandboxBackend === 'docker' || sandboxBackend === 'bwrap' || sandboxBackend === 'seatbelt') {
+    const runSandboxed = makeRunner({ backend: sandboxBackend, workspace })
+    const maxOutput = 8000
+    execTool = {
+      effects: approvalMode === 'ask_exec' ? 'destructive' : 'write',
+      description: `在 ${sandboxBackend} 沙箱内执行命令`,
+      timeoutMs: 30000,
+      parameters: {
+        type: 'object',
+        properties: {
+          cmd: { type: 'string', description: '要执行的命令' },
+          cwd: { type: 'string', description: '工作目录（相对工作区，默认工作区根）' },
+        },
+        required: ['cmd'],
+      },
+      run: async ({ cmd, cwd }) => {
+        if (!cmd || typeof cmd !== 'string') throw new Error('缺少 cmd')
+        if (cwd) {
+          const workdir = path.resolve(workspace, cwd)
+          if (!isInside(workdir, workspace)) throw new Error('工作区限制：cwd 越界 ' + workdir)
+        }
+        const started = Date.now()
+        const out = await runSandboxed(cmd, { cwd })
+        const text = (out.stdout || '') + (out.stderr ? '\n[stderr]\n' + out.stderr : '')
+        const truncated = text.length > maxOutput
+        return {
+          code: out.code,
+          ms: Date.now() - started,
+          truncated,
+          output: truncated ? text.slice(0, maxOutput) : text,
+          ...(truncated ? { note: `输出被截断：共 ${text.length} 字符，只返回前 ${maxOutput}` } : {}),
+        }
+      },
+    }
+  } else {
+    throw new Error('未知沙箱后端：' + sandboxBackend)
+  }
+
   return {
     list_files: {
       effects: 'readonly',
       description: '列出目录下的文件',
       parameters: { type: 'object', properties: { dir: { type: 'string' } } },
-      run: ({ dir }) => fs.readdirSync(path.resolve(workspace, dir || '.')).slice(0, 200),
+      run: ({ dir }) => {
+        const target = path.resolve(workspace, dir || '.')
+        if (!unrestricted && !isInside(target, workspace)) throw new Error('工作区限制：越界 ' + (dir || '.'))
+        return fs.readdirSync(target).slice(0, 200)
+      },
     },
     read_file: {
       effects: 'readonly',
-      description: '读取文本文件（最多 8000 字符）',
+      description: '读取文本文件（最多 12000 字符）',
       parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
       run: ({ name }) => {
         const f = path.resolve(workspace, name)
         // 用路径关系判断，不用字符串前缀（/work-evil 会被 /work 误判为内部）
-        if (!isInside(f, workspace)) throw new Error('工作区限制：越界 ' + name)
-        return fs.readFileSync(f, 'utf8').slice(0, 8000)
+        if (!unrestricted && !isInside(f, workspace)) throw new Error('工作区限制：越界 ' + name)
+        return fs.readFileSync(f, 'utf8').slice(0, 12000)
       },
     },
-    exec: makeShellTool({ workspace, mode: 'workspace' }),
+    write_file: {
+      effects: approvalMode === 'auto' ? 'write' : 'destructive',
+      description: unrestricted
+        ? '写入或覆盖文本文件（自动创建父目录）'
+        : '写入或覆盖工作区内的文本文件（自动创建父目录）',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '相对于工作区的文件路径' },
+          content: { type: 'string', description: '要写入的 UTF-8 文本内容' },
+        },
+        required: ['name', 'content'],
+      },
+      run: ({ name, path: filePath, content }) => {
+        const rel = name ?? filePath
+        if (!rel || typeof rel !== 'string') throw new Error('缺少文件名 name')
+        const f = path.resolve(workspace, rel)
+        if (!unrestricted && !isInside(f, workspace)) throw new Error('工作区限制：越界 ' + rel)
+        fs.mkdirSync(path.dirname(f), { recursive: true })
+        const text = String(content ?? '')
+        fs.writeFileSync(f, text, 'utf8')
+        return { ok: true, path: rel, bytes: Buffer.byteLength(text, 'utf8') }
+      },
+    },
+    exec: execTool,
   }
 }
 
 /* ---------- turn 状态（每个 server 一份） ---------- */
 
-function createTurnRunner({ absFile, workspace, adapterFactory }) {
+function parseNonNegInt(raw) {
+  const n = typeof raw === 'number'
+    ? raw
+    : (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN)
+  return Number.isInteger(n) && n >= 0 ? n : null
+}
+
+function createTurnRunner({ getFile, getWorkspace, getApprovalMode, getSandboxBackend, getMaxSteps, getMaxToolCalls, getLifecycle, getAdapter, createApprove }) {
   let running = false
   let controller = null
   return {
@@ -134,19 +273,35 @@ function createTurnRunner({ absFile, workspace, adapterFactory }) {
       controller.abort()
       return true
     },
-    async run(text, onEvent) {
+    async run(text, optsOrOnEvent) {
       if (running) { const e = new Error('上一轮还没跑完'); e.code = 'BUSY'; throw e }
+      const opts = typeof optsOrOnEvent === 'function' ? { onEvent: optsOrOnEvent } : (optsOrOnEvent || {})
+      const { onEvent, branch } = opts
       running = true
       controller = new AbortController()
-      const st = ElysStore.open(absFile)
+      const file = getFile()
+      const workspace = getWorkspace()
+      const approvalMode = getApprovalMode ? getApprovalMode() : 'ask_exec'
+      const sandboxBackend = getSandboxBackend ? getSandboxBackend() : 'workspace'
+      const maxSteps = getMaxSteps ? getMaxSteps() : 60
+      const maxToolCalls = getMaxToolCalls ? getMaxToolCalls() : 240
+      const st = ElysStore.open(file)
+      const budget = { tokens: 64000, maxSteps, maxToolCalls, recall: true }
+      if (typeof onEvent === 'function' && createApprove) {
+        budget.approve = createApprove({ signal: controller.signal, onEvent })
+      }
       const loop = new Loop({
-        store: st, model: adapterFactory(), tools: makeTools(workspace),
-        artifactDir: path.join(path.dirname(absFile), 'artifacts'),
-        budget: { tokens: 32000, maxSteps: 8, maxToolCalls: 12, recall: true },
+        store: st, model: getAdapter(), tools: makeTools(workspace, approvalMode, sandboxBackend),
+        artifactDir: path.join(path.dirname(file), 'artifacts'),
+        budget,
+        lifecycle: getLifecycle ? getLifecycle() : undefined,
       })
       try {
-        const r = await loop.runTurn(text, { signal: controller.signal, onEvent })
+        const r = await loop.runTurn(text, { signal: controller.signal, onEvent, branch })
         return { r, st, loop }
+      } catch (e) {
+        try { st.close() } catch { /* ignore */ }
+        throw e
       } finally {
         running = false
         controller = null
@@ -157,18 +312,212 @@ function createTurnRunner({ absFile, workspace, adapterFactory }) {
 
 /* ---------- 服务器 ---------- */
 
-export function createServer({ file, port = 4317, adapterFactory = () => new OpenAICompatAdapter() } = {}) {
-  const absFile = path.resolve(file)
-  const workspace = path.dirname(absFile)
-  const dir = path.dirname(absFile)
-  const runner = createTurnRunner({ absFile, workspace, adapterFactory })
+export function createServer({ file, port = 4317, workspace, configPath, adapterFactory } = {}) {
+  let activeFile = path.resolve(file)
+  let activeBranch = 'main'
+  const dir = path.dirname(activeFile)
+  const resolvedConfigPath = configPath ? path.resolve(configPath) : null
+  const hasCustomAdapter = typeof adapterFactory === 'function'
 
-  const readRecords = () => {
-    if (!fs.existsSync(absFile)) return []
-    const st = ElysStore.open(absFile)
+  const cfg = {
+    baseUrl: '',
+    model: '',
+    apiKey: '',
+    approvalMode: 'ask_exec',
+    sandboxBackend: 'workspace',
+    consolidateEvery: 0,
+    maxSteps: 60,
+    maxToolCalls: 240,
+    workspace: '',
+    recentWorkspaces: [],
+  }
+
+  if (resolvedConfigPath && fs.existsSync(resolvedConfigPath)) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(resolvedConfigPath, 'utf8') || '{}')
+      if (typeof saved.baseUrl === 'string') cfg.baseUrl = saved.baseUrl.trim().replace(/\/+$/, '')
+      if (typeof saved.model === 'string') cfg.model = saved.model.trim()
+      if (typeof saved.apiKey === 'string') cfg.apiKey = saved.apiKey.trim()
+      if (APPROVAL_MODES.has(saved.approvalMode)) cfg.approvalMode = saved.approvalMode
+      if (typeof saved.sandboxBackend === 'string' && BACKENDS.includes(saved.sandboxBackend) && saved.sandboxBackend !== 'win-acl') {
+        const probe = probeSandbox()
+        if (probe[saved.sandboxBackend]) cfg.sandboxBackend = saved.sandboxBackend
+      }
+      for (const k of ['consolidateEvery', 'maxSteps', 'maxToolCalls']) {
+        if (saved[k] !== undefined) {
+          const n = parseNonNegInt(saved[k])
+          if (n !== null) cfg[k] = n
+        }
+      }
+      if (typeof saved.workspace === 'string' && saved.workspace.trim()) cfg.workspace = saved.workspace.trim()
+      if (Array.isArray(saved.recentWorkspaces)) {
+        cfg.recentWorkspaces = saved.recentWorkspaces.filter((x) => typeof x === 'string' && x.trim()).slice(0, 8)
+      }
+    } catch { /* 忽略损坏配置文件，回退默认 */ }
+  }
+
+  let lifecycle = createLifecycle({
+    consolidateEvery: Number(cfg.consolidateEvery || 0),
+    autoRecover: true,
+    runBackground: true,
+  })
+
+  const ensureLedgerRecovered = (targetFile, opts = {}) => {
+    if (!targetFile || !fs.existsSync(targetFile)) return { fixed: 0, callIds: [] }
+    const st = ElysStore.open(targetFile)
+    try {
+      return lifecycle.ensureRecovered(st, opts)
+    } finally {
+      st.close()
+    }
+  }
+  ensureLedgerRecovered(activeFile)
+
+  let activeWorkspace = dir
+  if (workspace) {
+    activeWorkspace = path.resolve(workspace)
+  } else if (cfg.workspace) {
+    const candidate = path.resolve(cfg.workspace)
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        activeWorkspace = candidate
+      }
+    } catch { /* 回退 dir */ }
+  }
+  cfg.workspace = activeWorkspace
+
+  const saveConfig = () => {
+    if (!resolvedConfigPath) return
+    const parent = path.dirname(resolvedConfigPath)
+    fs.mkdirSync(parent, { recursive: true })
+    const tmp = `${resolvedConfigPath}.tmp.${process.pid}.${Date.now()}`
+    const payload = JSON.stringify({
+      baseUrl: cfg.baseUrl,
+      model: cfg.model,
+      apiKey: cfg.apiKey,
+      approvalMode: cfg.approvalMode,
+      sandboxBackend: cfg.sandboxBackend,
+      consolidateEvery: cfg.consolidateEvery,
+      maxSteps: cfg.maxSteps,
+      maxToolCalls: cfg.maxToolCalls,
+      workspace: activeWorkspace,
+      recentWorkspaces: cfg.recentWorkspaces,
+    }, null, 2) + '\n'
+    fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 })
+    fs.renameSync(tmp, resolvedConfigPath)
+    try { fs.chmodSync(resolvedConfigPath, 0o600) } catch { /* 忽略不支持 chmod 的文件系统 */ }
+  }
+
+  const effectiveBaseUrl = () => cfg.baseUrl || (process.env.ELYS_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '')
+  const effectiveModel = () => cfg.model || process.env.ELYS_MODEL || 'deepseek-chat'
+  const effectiveKeyInfo = () => {
+    if (cfg.apiKey) return { apiKey: cfg.apiKey, keySource: 'config' }
+    if (process.env.DEEPSEEK_API_KEY) return { apiKey: process.env.DEEPSEEK_API_KEY, keySource: 'env' }
+    const cred = resolveKey()
+    if (cred) return { apiKey: cred, keySource: 'credentials' }
+    return { apiKey: '', keySource: 'none' }
+  }
+
+  const getConfigView = () => {
+    const k = effectiveKeyInfo()
+    return {
+      baseUrl: effectiveBaseUrl(),
+      model: effectiveModel(),
+      hasKey: Boolean(k.apiKey),
+      keyMask: maskKey(k.apiKey),
+      keySource: k.keySource,
+      approvalMode: cfg.approvalMode,
+      sandboxBackend: cfg.sandboxBackend,
+      sandboxProbe: probeSandbox(),
+      consolidateEvery: cfg.consolidateEvery,
+      maxSteps: cfg.maxSteps,
+      maxToolCalls: cfg.maxToolCalls,
+      workspace: activeWorkspace,
+      recentWorkspaces: [...cfg.recentWorkspaces],
+      persisted: Boolean(resolvedConfigPath),
+    }
+  }
+
+  const recordRecentWorkspace = (ws) => {
+    cfg.recentWorkspaces = [ws, ...cfg.recentWorkspaces.filter((x) => x !== ws)].slice(0, 8)
+  }
+
+  const getAdapter = () => {
+    if (hasCustomAdapter) return adapterFactory()
+    const k = effectiveKeyInfo()
+    return new OpenAICompatAdapter({
+      apiKey: k.apiKey || undefined,
+      baseUrl: effectiveBaseUrl(),
+      model: effectiveModel(),
+    })
+  }
+
+  const pendingApprovals = new Map()
+  let apprSeq = 0
+  const createApprove = ({ signal, onEvent }) => ({ tool, args, callId }) => {
+    const id = 'appr-' + (++apprSeq)
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (decision) => {
+        if (settled) return
+        settled = true
+        pendingApprovals.delete(id)
+        signal?.removeEventListener('abort', onAbort)
+        resolve(Boolean(decision))
+      }
+      const onAbort = () => finish(false)
+      if (signal?.aborted) {
+        resolve(false)
+        return
+      }
+      pendingApprovals.set(id, { id, callId, tool, args, resolve: finish })
+      signal?.addEventListener('abort', onAbort, { once: true })
+      try {
+        onEvent({ type: 'approval_request', id, callId, tool, args })
+      } catch { /* ignore */ }
+    })
+  }
+
+  const runner = createTurnRunner({
+    getFile: () => activeFile,
+    getWorkspace: () => activeWorkspace,
+    getApprovalMode: () => cfg.approvalMode,
+    getSandboxBackend: () => cfg.sandboxBackend,
+    getMaxSteps: () => cfg.maxSteps,
+    getMaxToolCalls: () => cfg.maxToolCalls,
+    getLifecycle: () => lifecycle,
+    getAdapter,
+    createApprove,
+  })
+
+  const readAllRecords = () => {
+    if (!fs.existsSync(activeFile)) return []
+    const st = ElysStore.open(activeFile)
     const recs = st.readAll()
     st.close()
     return recs
+  }
+
+  const resolveBranch = (recs, branchParam) => {
+    if (branchParam !== undefined && branchParam !== null && branchParam !== '') {
+      const br = String(branchParam)
+      if (br !== 'main' && forkPointOf(recs, br) === null) {
+        const e = new Error(`未知分支: ${br}`)
+        e.status = 400
+        throw e
+      }
+      return br
+    }
+    if (activeBranch !== 'main' && forkPointOf(recs, activeBranch) === null) {
+      activeBranch = 'main'
+    }
+    return activeBranch
+  }
+
+  const readVisibleRecords = (branchParam) => {
+    const all = readAllRecords()
+    const br = resolveBranch(all, branchParam)
+    return { branch: br, recs: visible(all, br), all }
   }
 
   const json = (res, data, code = 200) => {
@@ -186,15 +535,16 @@ export function createServer({ file, port = 4317, adapterFactory = () => new Ope
         const body = await readBody(req)
         const text = String(body.text || '').trim()
         if (!text) return json(res, { error: 'text 为空' }, 400)
+        const branch = resolveBranch(readAllRecords(), body.branch)
         try {
-          const { r, st, loop } = await runner.run(text)
+          const { r, st, loop } = await runner.run(text, { branch })
           const recs = st.readAll()
           const answer = recs
             .filter((x) => x.cls === 'note' && x.role === 'assistant' && x.in === r.turnId)
             .map((x) => String(x.val)).join('\n')
           const calls = recs.filter((x) => x.cls === 'call' && x.in === r.turnId).map((x) => x.tool)
           st.close()
-          return json(res, { ok: true, turnId: r.turnId, steps: r.steps, stop: r.stopReason, answer, calls, tokens: loop.lastProjection?.tokens })
+          return json(res, { ok: true, turnId: r.turnId, steps: r.steps, stop: r.stopReason, answer, calls, tokens: loop.lastProjection?.tokens, branch })
         } catch (e) {
           if (e.code === 'BUSY') return json(res, { error: String(e.message) }, 409)
           return json(res, { ok: false, error: String(e.message || e) }, 500)
@@ -205,6 +555,7 @@ export function createServer({ file, port = 4317, adapterFactory = () => new Ope
         const body = await readBody(req)
         const text = String(body.text || '').trim()
         if (!text) return json(res, { error: 'text 为空' }, 400)
+        const branch = resolveBranch(readAllRecords(), body.branch)
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache', connection: 'keep-alive',
@@ -214,11 +565,11 @@ export function createServer({ file, port = 4317, adapterFactory = () => new Ope
         }
         req.on('close', () => { runner.abort() })
         try {
-          const { r, st } = await runner.run(text, (e) => send(e.type, e))
+          const { r, st, loop } = await runner.run(text, { branch, onEvent: (e) => send(e.type, e) })
           const recs = st.readAll()
           const answer = recs.filter((x) => x.cls === 'note' && x.role === 'assistant' && x.in === r.turnId).map((x) => String(x.val)).join('\n')
           st.close()
-          send('done', { ok: true, turnId: r.turnId, steps: r.steps, stop: r.stopReason, answer })
+          send('done', { ok: true, turnId: r.turnId, steps: r.steps, stop: r.stopReason, answer, tokens: loop.lastProjection?.tokens ?? null, branch })
         } catch (e) {
           send('error', { ok: false, error: String(e.message || e) })
         }
@@ -233,7 +584,7 @@ export function createServer({ file, port = 4317, adapterFactory = () => new Ope
       if (p === '/api/ledgers' && req.method === 'GET') {
         const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.elys')) : []
         return json(res, {
-          current: path.basename(absFile),
+          current: path.basename(activeFile),
           ledgers: names.map((n) => {
             const st = fs.statSync(path.join(dir, n))
             return { name: n, bytes: st.size, mtime: st.mtimeMs }
@@ -251,70 +602,555 @@ export function createServer({ file, port = 4317, adapterFactory = () => new Ope
         return json(res, { ok: true, name, path: target })
       }
 
+      if (p === '/api/ledgers/switch' && req.method === 'POST') {
+        if (runner.running) return json(res, { error: '回合运行中，禁止切换账本' }, 409)
+        const body = await readBody(req)
+        const name = String(body.name || '').trim()
+        if (!/^[\w.-]+\.elys$/.test(name)) return json(res, { error: '非法账本名（需 *.elys，仅字母数字._-）' }, 400)
+        const target = path.join(dir, name)
+        if (!isInside(target, dir)) return json(res, { error: '越界' }, 400)
+        if (!fs.existsSync(target)) return json(res, { error: '账本不存在: ' + name }, 404)
+        activeFile = target
+        activeBranch = 'main'
+        ensureLedgerRecovered(activeFile)
+        return json(res, { ok: true, current: name, file: activeFile, branch: 'main' })
+      }
+
       if (p === '/api/rules' && req.method === 'POST') {
         const b = await readBody(req)
         const val = String(b.val || '').trim()
         if (!val) return json(res, { error: 'val 为空' }, 400)
-        const st = ElysStore.open(absFile)
-        const seq = st.append({ cls: 'rule', id: b.id || `r-${st.lastSeq + 1}`, val, scope: b.scope || 'global', priority: Number(b.priority ?? 5) }, { validate: true })
-        st.sync?.(); st.close()
-        return json(res, { ok: true, seq })
+        const scope = b.scope ? String(b.scope) : 'global'
+        const priority = b.priority === undefined || b.priority === null || b.priority === '' ? 5 : Number(b.priority)
+        if (!Number.isInteger(priority)) return json(res, { error: 'priority 必须为整数' }, 400)
+        const st = ElysStore.open(activeFile)
+        try {
+          const id = String(b.id || '').trim() || `r-${st.lastSeq + 1}`
+          const seq = addRule(st, { id, val, scope, priority })
+          st.sync?.()
+          const written = st.readAll().find((r) => r.seq === seq)
+          return json(res, { ok: true, seq, id: written?.id || id })
+        } catch (e) {
+          return json(res, { error: String(e.message || e) }, 400)
+        } finally {
+          st.close()
+        }
       }
 
       if (p === '/api/profile' && req.method === 'POST') {
         const b = await readBody(req)
         const val = String(b.val || '').trim()
         if (!val) return json(res, { error: 'val 为空' }, 400)
-        const st = ElysStore.open(absFile)
-        const seq = st.append({ cls: 'prof', id: b.id || `p-${st.lastSeq + 1}`, val, level: Number(b.level ?? 1), topic: b.topic || 'general' }, { validate: true })
-        st.sync?.(); st.close()
-        return json(res, { ok: true, seq })
+        const level = b.level === undefined || b.level === null || b.level === '' ? 1 : Number(b.level)
+        if (![0, 1, 2].includes(level)) return json(res, { error: 'level 必须为 0、1 或 2' }, 400)
+        const st = ElysStore.open(activeFile)
+        try {
+          const id = String(b.id || '').trim() || `p-${st.lastSeq + 1}`
+          const existing = listProfile(st.readAll(), { minLevel: 0 }).find((r) => r.id === id)
+          const finalId = existing ? `${id}-v${st.lastSeq + 1}` : id
+          const rec = { cls: 'prof', id: finalId, val, level, topic: b.topic ? String(b.topic) : 'general' }
+          if (existing) rec.supersedes = id
+          const seq = st.append(rec, { validate: true })
+          st.sync?.()
+          return json(res, { ok: true, seq, id: finalId })
+        } catch (e) {
+          return json(res, { error: String(e.message || e) }, 400)
+        } finally {
+          st.close()
+        }
+      }
+
+      if (p === '/api/profile/level' && req.method === 'POST') {
+        const b = await readBody(req)
+        const id = String(b.id || '').trim()
+        const level = Number(b.level)
+        if (!id || b.level === undefined || b.level === null || b.level === '' || ![0, 1, 2].includes(level)) {
+          return json(res, { error: '需要有效 id 与 level (0|1|2)' }, 400)
+        }
+        const st = ElysStore.open(activeFile)
+        try {
+          const cur = listProfile(st.readAll(), { minLevel: 0 }).find((r) => r.id === id)
+          if (!cur) return json(res, { error: '画像不存在: ' + id }, 404)
+          const newId = `${id}-v${st.lastSeq + 1}`
+          const rec = { cls: 'prof', id: newId, val: cur.val, level, supersedes: id }
+          if (cur.topic) rec.topic = cur.topic
+          const seq = st.append(rec, { validate: true })
+          st.sync?.()
+          return json(res, { ok: true, seq, id: newId, level })
+        } catch (e) {
+          return json(res, { error: String(e.message || e) }, 400)
+        } finally {
+          st.close()
+        }
       }
 
       if (p === '/api/branches' && req.method === 'GET') {
-        const recs = readRecords()
-        const forks = recs.filter((r) => r.cls === 'ev' && r.src === 'branch' && String(r.id || '').startsWith('fork-'))
-          .map((r) => ({ name: String(r.id).replace(/^fork-/, ''), fromSeq: forkPointOf(recs, String(r.id).replace(/^fork-/, '')) }))
-        return json(res, { branches: forks, current: 'main' })
+        const recs = readAllRecords()
+        if (activeBranch !== 'main' && forkPointOf(recs, activeBranch) === null) activeBranch = 'main'
+        const isBiz = (r) => r.src !== 'branch'
+        const mainCount = ownRecords(recs, 'main').filter(isBiz).length
+        const seen = new Set()
+        const branches = []
+        for (const r of recs) {
+          if (r.cls === 'ev' && r.src === 'branch' && String(r.id || '').startsWith('fork-')) {
+            const name = String(r.id).replace(/^fork-/, '')
+            if (seen.has(name)) continue
+            seen.add(name)
+            branches.push({
+              name,
+              fromSeq: forkPointOf(recs, name),
+              ownCount: ownRecords(recs, name).filter(isBiz).length,
+            })
+          }
+        }
+        return json(res, { current: activeBranch, mainCount, branches })
+      }
+
+      if (p === '/api/branches/switch' && req.method === 'POST') {
+        if (runner.running) return json(res, { error: '回合运行中，禁止切换分支' }, 409)
+        const b = await readBody(req)
+        const name = String(b.name || '').trim()
+        const all = readAllRecords()
+        if (name !== 'main' && (!name || forkPointOf(all, name) === null)) {
+          return json(res, { error: '未知分支: ' + name }, 404)
+        }
+        activeBranch = name
+        return json(res, { ok: true, current: activeBranch })
       }
 
       if (p === '/api/branches/fork' && req.method === 'POST') {
         const b = await readBody(req)
         const name = String(b.name || '').trim()
         if (!name) return json(res, { error: 'name 为空' }, 400)
-        const st = ElysStore.open(absFile)
+        const st = ElysStore.open(activeFile)
         try {
           const r = fork(st, { name, fromSeq: b.fromSeq })
           st.sync?.(); st.close()
-          return json(res, { ok: true, name: r.name, fromSeq: r.fromSeq })
+          if (b.switchTo === true) activeBranch = r.name
+          return json(res, { ok: true, name: r.name, fromSeq: r.fromSeq, current: activeBranch })
         } catch (e) {
           st.close()
           return json(res, { error: String(e.message || e) }, 400)
         }
       }
 
-      if (p === '/api/consolidate' && req.method === 'POST') {
-        let model
-        try { model = adapterFactory() } catch (e) {
-          return json(res, { ok: false, error: '缺少模型凭据：' + String(e.message || e) }, 400)
+      if (p === '/api/approval' && req.method === 'POST') {
+        const b = await readBody(req)
+        const id = String(b.id || '').trim()
+        const entry = id ? pendingApprovals.get(id) : null
+        if (!entry) return json(res, { ok: false, error: '审批请求不存在或已处理: ' + id }, 404)
+        const approved = Boolean(b.approved)
+        entry.resolve(approved)
+        return json(res, { ok: true, id, approved })
+      }
+
+      if (p === '/api/config' && req.method === 'GET') {
+        return json(res, getConfigView())
+      }
+
+      if (p === '/api/config' && req.method === 'POST') {
+        const b = await readBody(req)
+        if (b.approvalMode !== undefined && !APPROVAL_MODES.has(b.approvalMode)) {
+          return json(res, { ok: false, error: '非法 approvalMode: ' + String(b.approvalMode) }, 400)
         }
-        const st = ElysStore.open(absFile)
+        let nextSandboxBackend
+        if (b.sandboxBackend !== undefined) {
+          const val = String(b.sandboxBackend)
+          if (!BACKENDS.includes(val)) {
+            return json(res, { ok: false, error: '非法 sandboxBackend: ' + val }, 400)
+          }
+          if (val === 'win-acl') {
+            return json(res, { ok: false, error: '沙箱后端 win-acl 未实现，请用 workspace / none / docker' }, 400)
+          }
+          const probe = probeSandbox()
+          if (!probe[val]) {
+            return json(res, { ok: false, error: `沙箱后端 ${val} 当前不可用` }, 400)
+          }
+          nextSandboxBackend = val
+        }
+        let nextConsolidateEvery
+        if (b.consolidateEvery !== undefined) {
+          const n = parseNonNegInt(b.consolidateEvery)
+          if (n === null) {
+            return json(res, { ok: false, error: 'consolidateEvery 必须为非负整数' }, 400)
+          }
+          nextConsolidateEvery = n
+        }
+        let nextMaxSteps
+        if (b.maxSteps !== undefined) {
+          const n = parseNonNegInt(b.maxSteps)
+          if (n === null) {
+            return json(res, { ok: false, error: 'maxSteps 必须为非负整数' }, 400)
+          }
+          nextMaxSteps = n
+        }
+        let nextMaxToolCalls
+        if (b.maxToolCalls !== undefined) {
+          const n = parseNonNegInt(b.maxToolCalls)
+          if (n === null) {
+            return json(res, { ok: false, error: 'maxToolCalls 必须为非负整数' }, 400)
+          }
+          nextMaxToolCalls = n
+        }
+        let resolvedWs
+        if (b.workspace !== undefined) {
+          const rawWs = typeof b.workspace === 'string' ? b.workspace.trim() : ''
+          if (!rawWs) return json(res, { ok: false, error: 'workspace 不能为空' }, 400)
+          resolvedWs = path.resolve(rawWs)
+          if (!fs.existsSync(resolvedWs) || !fs.statSync(resolvedWs).isDirectory()) {
+            return json(res, { ok: false, error: '工作区不存在或不是目录: ' + rawWs }, 400)
+          }
+        }
+
+        if (b.approvalMode !== undefined) cfg.approvalMode = b.approvalMode
+        if (nextSandboxBackend !== undefined) cfg.sandboxBackend = nextSandboxBackend
+        if (nextConsolidateEvery !== undefined && nextConsolidateEvery !== cfg.consolidateEvery) {
+          cfg.consolidateEvery = nextConsolidateEvery
+          lifecycle = createLifecycle({
+            consolidateEvery: cfg.consolidateEvery,
+            autoRecover: true,
+            runBackground: true,
+          })
+        }
+        if (nextMaxSteps !== undefined) cfg.maxSteps = nextMaxSteps
+        if (nextMaxToolCalls !== undefined) cfg.maxToolCalls = nextMaxToolCalls
+        if (resolvedWs !== undefined) {
+          activeWorkspace = resolvedWs
+          cfg.workspace = resolvedWs
+          recordRecentWorkspace(resolvedWs)
+        }
+        if (typeof b.baseUrl === 'string') {
+          cfg.baseUrl = b.baseUrl.trim().replace(/\/+$/, '')
+        }
+        if (typeof b.model === 'string') {
+          cfg.model = b.model.trim()
+        }
+        if (b.clearApiKey === true) {
+          cfg.apiKey = ''
+        } else if (typeof b.apiKey === 'string' && b.apiKey.trim() !== '') {
+          cfg.apiKey = b.apiKey.trim()
+        }
+        saveConfig()
+        return json(res, { ok: true, ...getConfigView() })
+      }
+
+      if (p === '/api/config/test' && req.method === 'POST') {
+        const b = await readBody(req)
+        const testBaseUrl = (typeof b.baseUrl === 'string' && b.baseUrl.trim())
+          ? b.baseUrl.trim().replace(/\/+$/, '')
+          : effectiveBaseUrl()
+        const testModel = (typeof b.model === 'string' && b.model.trim())
+          ? b.model.trim()
+          : effectiveModel()
+        const testKey = (typeof b.apiKey === 'string' && b.apiKey.trim())
+          ? b.apiKey.trim()
+          : effectiveKeyInfo().apiKey
         try {
-          const r = await consolidate({ store: st, adapter: model })
-          st.sync?.(); st.close()
-          return json(res, { ok: true, from: r.from, to: r.to, entities: r.entities, relations: r.relations })
+          const adapter = new OpenAICompatAdapter({
+            apiKey: testKey || undefined,
+            baseUrl: testBaseUrl,
+            model: testModel,
+            timeoutMs: 15000,
+          })
+          const models = await adapter.listModels()
+          return json(res, { ok: true, models })
         } catch (e) {
-          st.close()
           return json(res, { ok: false, error: String(e.message || e) }, 400)
         }
       }
 
+      if (p === '/api/workspace' && req.method === 'GET') {
+        return json(res, { workspace: activeWorkspace, ledgerDir: dir, recentWorkspaces: [...cfg.recentWorkspaces] })
+      }
+
+      if (p === '/api/workspace' && req.method === 'POST') {
+        const b = await readBody(req)
+        const raw = typeof b.path === 'string' ? b.path.trim() : ''
+        if (!raw) return json(res, { ok: false, error: 'path 不能为空' }, 400)
+        const resolved = path.resolve(raw)
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+          return json(res, { ok: false, error: '工作区不存在或不是目录: ' + raw }, 400)
+        }
+        activeWorkspace = resolved
+        cfg.workspace = resolved
+        recordRecentWorkspace(resolved)
+        saveConfig()
+        return json(res, { ok: true, workspace: activeWorkspace, recentWorkspaces: [...cfg.recentWorkspaces] })
+      }
+
+      if (p === '/api/fs/tree' && req.method === 'GET') {
+        const relDir = url.searchParams.get('dir') || ''
+        const depthRaw = url.searchParams.get('depth')
+        const maxDepth = depthRaw === null || depthRaw === '' ? 2 : Math.max(1, Math.min(10, Number(depthRaw) || 2))
+        const targetDir = path.resolve(activeWorkspace, relDir || '.')
+        if (!isInside(targetDir, activeWorkspace)) {
+          return json(res, { ok: false, error: '路径越界' }, 403)
+        }
+        if (!fs.existsSync(targetDir)) {
+          return json(res, { ok: false, error: '目录不存在' }, 404)
+        }
+        if (!fs.statSync(targetDir).isDirectory()) {
+          return json(res, { ok: false, error: '路径不是目录' }, 400)
+        }
+        const counter = { count: 0, truncated: false }
+        const walk = (absDir, curDepth) => {
+          let names
+          try { names = fs.readdirSync(absDir) } catch { return [] }
+          const dirs = []
+          const files = []
+          for (const name of names) {
+            if (FS_SKIP.has(name)) continue
+            const full = path.join(absDir, name)
+            let st
+            try { st = fs.lstatSync(full) } catch { continue }
+            if (st.isSymbolicLink()) {
+              try { st = fs.statSync(full) } catch { continue }
+            }
+            const rel = path.relative(activeWorkspace, full).split(path.sep).join('/')
+            if (st.isDirectory()) {
+              dirs.push({ name, rel, full })
+            } else if (st.isFile()) {
+              files.push({ name, rel, bytes: st.size })
+            }
+          }
+          dirs.sort((a, b) => a.name.localeCompare(b.name))
+          files.sort((a, b) => a.name.localeCompare(b.name))
+          const out = []
+          for (const d of dirs) {
+            if (counter.count >= FS_MAX_ITEMS) { counter.truncated = true; break }
+            counter.count++
+            const item = { name: d.name, rel: d.rel, type: 'dir' }
+            if (curDepth < maxDepth && !counter.truncated) {
+              item.children = walk(d.full, curDepth + 1)
+            }
+            out.push(item)
+          }
+          for (const f of files) {
+            if (counter.count >= FS_MAX_ITEMS) { counter.truncated = true; break }
+            counter.count++
+            out.push({ name: f.name, rel: f.rel, type: 'file', bytes: f.bytes })
+          }
+          return out
+        }
+        const items = walk(targetDir, 1)
+        const dirRel = path.relative(activeWorkspace, targetDir).split(path.sep).join('/')
+        return json(res, { ok: true, dir: dirRel, items, total: counter.count, truncated: counter.truncated })
+      }
+
+      if (p === '/api/fs/file' && req.method === 'GET') {
+        const relRaw = url.searchParams.get('path') || ''
+        if (!relRaw) return json(res, { ok: false, error: '缺少 path 参数' }, 400)
+        const target = path.resolve(activeWorkspace, relRaw)
+        if (!isInside(target, activeWorkspace)) {
+          return json(res, { ok: false, error: '路径越界' }, 403)
+        }
+        if (!fs.existsSync(target)) {
+          return json(res, { ok: false, error: '文件不存在' }, 404)
+        }
+        const st = fs.statSync(target)
+        if (st.isDirectory()) {
+          return json(res, { ok: false, error: '目标是目录，不能作为文件读取' }, 400)
+        }
+        const bytes = st.size
+        const probeLen = Math.min(4096, bytes)
+        const probeBuf = Buffer.alloc(probeLen)
+        if (probeLen > 0) {
+          const fd = fs.openSync(target, 'r')
+          try { fs.readSync(fd, probeBuf, 0, probeLen, 0) } finally { fs.closeSync(fd) }
+        }
+        const rel = path.relative(activeWorkspace, target).split(path.sep).join('/')
+        if (probeBuf.includes(0)) {
+          return json(res, { ok: true, rel, binary: true, bytes })
+        }
+        const rawText = fs.readFileSync(target, 'utf8')
+        const truncated = rawText.length > FS_MAX_CHARS
+        const content = truncated ? rawText.slice(0, FS_MAX_CHARS) : rawText
+        return json(res, { ok: true, rel, binary: false, bytes, truncated, content })
+      }
+
+      if (p === '/api/git/status' && req.method === 'GET') {
+        const gitOpts = { cwd: activeWorkspace, windowsHide: true, timeout: 5000 }
+        let statusOut
+        try {
+          statusOut = await execFileAsync('git', ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-b'], gitOpts)
+        } catch {
+          return json(res, { isGit: false, files: [] })
+        }
+        const statsMap = new Map()
+        const collectNumstat = async (args) => {
+          try {
+            const r = await execFileAsync('git', args, gitOpts)
+            for (const line of r.stdout.split(/\r?\n/)) {
+              if (!line.trim()) continue
+              const parts = line.split('\t')
+              if (parts.length < 3) continue
+              const added = parts[0] === '-' ? 0 : (Number(parts[0]) || 0)
+              const removed = parts[1] === '-' ? 0 : (Number(parts[1]) || 0)
+              const fp = parts.slice(2).join('\t').split(' -> ').at(-1)
+              const prev = statsMap.get(fp) || { added: 0, removed: 0 }
+              statsMap.set(fp, { added: prev.added + added, removed: prev.removed + removed })
+            }
+          } catch { /* 忽略无 HEAD 或空 diff */ }
+        }
+        await collectNumstat(['-c', 'core.quotePath=false', 'diff', '--numstat'])
+        await collectNumstat(['-c', 'core.quotePath=false', 'diff', '--cached', '--numstat'])
+
+        let branch = ''
+        const files = []
+        for (const line of statusOut.stdout.split(/\r?\n/)) {
+          if (!line) continue
+          if (line.startsWith('## ')) {
+            const head = line.slice(3).trim()
+            if (head.startsWith('No commits yet on ')) {
+              branch = head.slice('No commits yet on '.length).trim()
+            } else {
+              branch = head.split('...')[0].split(' ')[0].trim()
+            }
+            continue
+          }
+          if (line.length < 4) continue
+          const status = line.slice(0, 2)
+          const rawPath = line.slice(3)
+          const fp = rawPath.includes(' -> ') ? rawPath.split(' -> ').at(-1) : rawPath
+          const ns = statsMap.get(fp) || { added: 0, removed: 0 }
+          files.push({
+            status,
+            path: fp,
+            added: ns.added,
+            removed: ns.removed,
+            staged: status[0] !== ' ' && status[0] !== '?',
+            untracked: status === '??',
+          })
+        }
+        return json(res, { isGit: true, branch, files })
+      }
+
+      if (p === '/api/git/diff' && req.method === 'GET') {
+        const fileParam = url.searchParams.get('file') || ''
+        if (fileParam) {
+          const target = path.resolve(activeWorkspace, fileParam)
+          if (!isInside(target, activeWorkspace)) {
+            return json(res, { ok: false, error: '路径越界' }, 403)
+          }
+        }
+        const gitOpts = { cwd: activeWorkspace, windowsHide: true, timeout: 5000 }
+        try {
+          await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], gitOpts)
+        } catch {
+          return json(res, { isGit: false, file: fileParam, diff: '', truncated: false })
+        }
+        let diff = ''
+        if (fileParam) {
+          const relTarget = path.relative(activeWorkspace, path.resolve(activeWorkspace, fileParam)).split(path.sep).join('/')
+          let isUntracked = false
+          try {
+            const ls = await execFileAsync('git', ['-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard', '--', relTarget], gitOpts)
+            isUntracked = Boolean(ls.stdout.trim())
+          } catch { /* ignore */ }
+          if (isUntracked) {
+            const abs = path.resolve(activeWorkspace, relTarget)
+            if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+              const probeLen = Math.min(4096, fs.statSync(abs).size)
+              const probeBuf = Buffer.alloc(probeLen)
+              if (probeLen > 0) {
+                const fd = fs.openSync(abs, 'r')
+                try { fs.readSync(fd, probeBuf, 0, probeLen, 0) } finally { fs.closeSync(fd) }
+              }
+              if (probeBuf.includes(0)) {
+                diff = `Binary file ${relTarget}`
+              } else {
+                const raw = fs.readFileSync(abs, 'utf8')
+                const lines = raw.split('\n')
+                diff = `--- /dev/null\n+++ b/${relTarget}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => '+' + l).join('\n')}`
+              }
+            }
+          } else {
+            try {
+              const r = await execFileAsync('git', ['diff', 'HEAD', '--', relTarget], gitOpts)
+              diff = r.stdout
+            } catch {
+              const r1 = await execFileAsync('git', ['diff', '--', relTarget], gitOpts).catch(() => ({ stdout: '' }))
+              const r2 = await execFileAsync('git', ['diff', '--cached', '--', relTarget], gitOpts).catch(() => ({ stdout: '' }))
+              diff = [r1.stdout, r2.stdout].filter(Boolean).join('\n')
+            }
+          }
+        } else {
+          try {
+            const r = await execFileAsync('git', ['diff', 'HEAD'], gitOpts)
+            diff = r.stdout
+          } catch {
+            const r1 = await execFileAsync('git', ['diff'], gitOpts).catch(() => ({ stdout: '' }))
+            const r2 = await execFileAsync('git', ['diff', '--cached'], gitOpts).catch(() => ({ stdout: '' }))
+            diff = [r1.stdout, r2.stdout].filter(Boolean).join('\n')
+          }
+        }
+        const truncated = diff.length > GIT_MAX_DIFF
+        return json(res, {
+          isGit: true,
+          file: fileParam,
+          diff: truncated ? diff.slice(0, GIT_MAX_DIFF) : diff,
+          truncated,
+        })
+      }
+
+      if (p === '/api/consolidate' && req.method === 'POST') {
+        let model
+        try { model = getAdapter() } catch (e) {
+          return json(res, { ok: false, error: '缺少模型凭据：' + String(e.message || e) }, 400)
+        }
+        const st = ElysStore.open(activeFile)
+        try {
+          const r = await lifecycle.runConsolidationNow({ store: st, adapter: model })
+          if (r.busy) {
+            return json(res, { ok: false, busy: true, error: r.error }, 409)
+          }
+          st.sync?.()
+          if (r.skipped) {
+            return json(res, { ok: true, skipped: true, reason: r.reason, pending: r.pending })
+          }
+          if (r.ok === false) {
+            return json(res, { ok: false, error: r.error }, 400)
+          }
+          return json(res, { ok: true, from: r.from, to: r.to, entities: r.entities, relations: r.relations })
+        } catch (e) {
+          return json(res, { ok: false, error: String(e.message || e) }, 400)
+        } finally {
+          st.close()
+        }
+      }
+
+      if (p === '/api/lifecycle/recover' && req.method === 'POST') {
+        if (runner.running) return json(res, { ok: false, error: '回合运行中，禁止恢复账本' }, 409)
+        if (!fs.existsSync(activeFile)) {
+          return json(res, { ok: false, error: '账本不存在' }, 404)
+        }
+        const r = ensureLedgerRecovered(activeFile, { force: true })
+        return json(res, { ok: true, fixed: r.fixed, callIds: r.callIds })
+      }
+
       /* ---- 只读 ---- */
       if (p === '/api/state') {
-        const recs = readRecords()
+        const { branch, recs } = readVisibleRecords(url.searchParams.get('branch'))
         return json(res, {
-          file: absFile,
-          exists: fs.existsSync(absFile),
+          file: activeFile,
+          exists: fs.existsSync(activeFile),
+          currentLedger: path.basename(activeFile),
+          currentBranch: branch,
+          pendingConsolidation: pendingRecords(recs).length,
+          running: runner.running,
+          workspace: activeWorkspace,
+          approvalMode: cfg.approvalMode,
+          sandboxBackend: cfg.sandboxBackend,
+          sandboxProbe: probeSandbox(),
+          consolidateEvery: cfg.consolidateEvery,
+          maxSteps: cfg.maxSteps,
+          maxToolCalls: cfg.maxToolCalls,
+          config: getConfigView(),
+          lifecycle: lifecycle.status(),
+          pendingApprovals: pendingApprovals.size,
+          model: effectiveModel(),
+          baseUrl: effectiveBaseUrl(),
+          hasKey: Boolean(effectiveKeyInfo().apiKey),
           summary: summarize(recs),
           rules: listRules(recs).map((r) => ({ id: r.id, val: r.val, scope: r.scope, priority: r.priority })),
           profile: listProfile(recs, { minLevel: 0 }).map((r) => ({ id: r.id, val: r.val, level: r.level, topic: r.topic })),
@@ -322,30 +1158,111 @@ export function createServer({ file, port = 4317, adapterFactory = () => new Ope
       }
 
       if (p === '/api/turns') {
-        const recs = readRecords()
+        const { branch, recs } = readVisibleRecords(url.searchParams.get('branch'))
         const limit = Number(url.searchParams.get('limit') || 50)
         const all = buildTurns(recs)
-        return json(res, { turns: all.slice(-limit).reverse() })
+        return json(res, { branch, turns: all.slice(-limit).reverse() })
       }
 
       if (p === '/api/records') {
-        const recs = readRecords()
+        const { branch, recs } = readVisibleRecords(url.searchParams.get('branch'))
         const since = Number(url.searchParams.get('since') || 0)
         const limit = Number(url.searchParams.get('limit') || 200)
-        return json(res, { records: recs.filter((r) => r.seq >= since).slice(0, limit) })
+        const cls = url.searchParams.get('cls') || ''
+        let filtered = recs.filter((r) => r.seq >= since)
+        if (cls) filtered = filtered.filter((r) => r.cls === cls)
+        return json(res, { branch, total: filtered.length, records: filtered.slice(0, limit) })
       }
 
       if (p === '/api/recall') {
         const q = url.searchParams.get('q') || ''
-        const recs = readRecords()
-        const index = buildIndex(recs, { file: absFile })
+        const { branch, recs } = readVisibleRecords(url.searchParams.get('branch'))
+        const index = buildIndex(recs, { file: activeFile })
         const budget = Number(url.searchParams.get('budget') || 400)
-        return json(res, { q, items: recall(q, { index, budgetTokens: budget }) })
+        return json(res, { q, branch, items: recall(q, { index, budgetTokens: budget }) })
+      }
+
+      if (p === '/api/expand') {
+        const seqRaw = url.searchParams.get('seq')
+        const seq = Number(seqRaw)
+        if (!seqRaw || !Number.isInteger(seq) || seq <= 0) {
+          return json(res, { ok: false, error: 'seq 必须为正整数' }, 400)
+        }
+        const { recs } = readVisibleRecords(url.searchParams.get('branch'))
+        const r = expand({ seq }, { records: recs, file: activeFile })
+        if (!r.ok) return json(res, { ok: false, error: r.error }, 404)
+        const record = recs.find((x) => x.seq === seq)
+        const fromSeqs = Object.keys(record).filter((k) => k.startsWith('from.')).map((k) => Number(record[k]))
+        const sources = fromSeqs
+          .map((s) => recs.find((x) => x.seq === s))
+          .filter(Boolean)
+          .map((x) => ({
+            seq: x.seq,
+            cls: x.cls,
+            id: x.id ?? null,
+            role: x.role ?? null,
+            val: x.val ?? null,
+            tool: x.tool ?? null,
+          }))
+        return json(res, { ok: true, path: r.path, text: r.text, record, sources })
+      }
+
+      if (p === '/api/artifact') {
+        const id = String(url.searchParams.get('id') || '').trim()
+        const all = readAllRecords()
+        const rec = id ? all.find((r) => r.cls === 'art' && r.id === id) : null
+        if (!rec) return json(res, { ok: false, error: 'artifact not found: ' + id }, 404)
+        const baseDir = path.dirname(activeFile)
+        const artPath = resolveStored(baseDir, rec.path || '')
+        if (!rec.path || !isInside(artPath, baseDir)) {
+          return json(res, { ok: false, error: 'artifact 路径越界' }, 403)
+        }
+        if (!fs.existsSync(artPath)) {
+          return json(res, { ok: false, error: 'artifact 文件不存在' }, 404)
+        }
+        const offsetRaw = url.searchParams.get('offset')
+        const limitRaw = url.searchParams.get('limit')
+        const offset = Math.max(0, offsetRaw === null || offsetRaw === '' ? 0 : Number(offsetRaw) || 0)
+        const limit = Math.max(0, limitRaw === null || limitRaw === '' ? 16000 : Number(limitRaw))
+        const text = fs.readFileSync(artPath, 'utf8')
+        const slice = text.slice(offset, offset + (Number.isFinite(limit) ? limit : 16000))
+        return json(res, {
+          ok: true,
+          id: rec.id,
+          mime: rec.mime || 'text/plain',
+          bytes: rec.bytes ?? null,
+          total: text.length,
+          offset,
+          returned: slice.length,
+          content: slice,
+          path: rec.path,
+        })
+      }
+
+      if (p === '/api/semantic') {
+        const { branch, recs } = readVisibleRecords(url.searchParams.get('branch'))
+        const semantics = recs
+          .filter((r) => r.cls === 'note' && String(r.id || '').startsWith('sem-'))
+          .map((r) => ({
+            id: r.id,
+            seq: r.seq,
+            val: r.val,
+            from: Object.keys(r).filter((k) => k.startsWith('from.')).map((k) => r[k]),
+            about: Object.keys(r).filter((k) => k.startsWith('about.')).map((k) => r[k]),
+          }))
+          .reverse()
+        const entities = recs
+          .filter((r) => r.cls === 'ent')
+          .map((r) => ({ id: r.id, seq: r.seq, kind: r.kind, name: r.name }))
+        const relations = recs
+          .filter((r) => r.cls === 'rel')
+          .map((r) => ({ id: r.id, seq: r.seq, from: r.from, to: r.to, kind: r.kind, weight: r.weight }))
+        return json(res, { branch, pending: pendingRecords(recs).length, semantics, entities, relations })
       }
 
       if (p === '/api/export') {
         const fmt = url.searchParams.get('format') || 'jsonl'
-        const recs = readRecords()
+        const { recs } = readVisibleRecords(url.searchParams.get('branch'))
         const body = fmt === 'ft' ? toJsonl(toFinetune(recs)) : toJsonl(recs)
         res.writeHead(200, {
           'content-type': 'application/x-ndjson; charset=utf-8',
@@ -355,21 +1272,48 @@ export function createServer({ file, port = 4317, adapterFactory = () => new Ope
       }
 
       // 静态文件
-      const rel = p === '/' ? 'index.html' : p.replace(/^\/+/, '')
-      const target = path.join(UI_DIR, rel)
-      if (!target.startsWith(UI_DIR)) { res.writeHead(403); return res.end('forbidden') }
+      let rel = p === '/' ? 'index.html' : p.replace(/^\/+/, '')
+      try { rel = decodeURIComponent(rel) } catch { res.writeHead(400); return res.end('bad request') }
+      const target = path.resolve(UI_DIR, rel)
+      if (!isInside(target, UI_DIR)) { res.writeHead(403); return res.end('forbidden') }
       if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
         return res.end('not found: ' + rel)
       }
-      res.writeHead(200, { 'content-type': MIME[path.extname(target)] || 'application/octet-stream' })
+      res.writeHead(200, {
+        'content-type': MIME[path.extname(target)] || 'application/octet-stream',
+        'cache-control': 'no-cache',
+      })
       return res.end(fs.readFileSync(target))
     } catch (e) {
-      return json(res, { error: String(e.message || e) }, 500)
+      return json(res, { error: String(e.message || e) }, e.status || 500)
     }
   })
 
-  return { server, listen: () => new Promise((r) => server.listen(port, '127.0.0.1', () => r(server.address().port))) }
+  const listen = () => new Promise((resolve, reject) => {
+    const onErr = (err) => reject(err)
+    server.once('error', onErr)
+    server.listen(port, '127.0.0.1', () => {
+      server.removeListener('error', onErr)
+      resolve(server.address().port)
+    })
+  })
+
+  const close = async () => {
+    runner.abort()
+    for (const item of [...pendingApprovals.values()]) {
+      item.resolve(false)
+    }
+    pendingApprovals.clear()
+    await lifecycle.flush().catch(() => {})
+    return new Promise((resolve) => {
+      if (!server.listening) return resolve()
+      server.closeIdleConnections?.()
+      server.close(() => resolve())
+    })
+  }
+
+  return { server, listen, close }
 }
 
 /* ---------- CLI ---------- */
@@ -378,13 +1322,21 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   const args = process.argv.slice(2)
   const file = args.find((a) => a.endsWith('.elys')) || process.env.ELYS_FILE || 'main.elys'
   const port = Number(args.find((a) => /^\d+$/.test(a)) || process.env.PORT || 4317)
+  const autoCreate = args.includes('--auto-create') || process.env.ELYS_AUTO_CREATE === '1'
   if (!fs.existsSync(file)) {
-    console.error(`账本不存在：${path.resolve(file)}`)
-    console.error('提示：先跑一次循环，或用 node elys.mjs new <file> 建一个')
-    process.exit(1)
+    if (autoCreate) {
+      fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true })
+      ElysStore.create(file).close()
+    } else {
+      console.error(`账本不存在：${path.resolve(file)}`)
+      console.error('提示：先跑一次循环，或用 node elys.mjs new <file> 建一个')
+      process.exit(1)
+    }
   }
-  const { listen } = createServer({ file, port })
+  const workspace = process.env.ELYS_WORKSPACE || undefined
+  const configPath = process.env.ELYS_CONFIG || undefined
+  const { listen } = createServer({ file, port, workspace, configPath })
   const p = await listen()
-  console.log(`ELYS UI  →  http://127.0.0.1:${p}/`)
+  console.log(`Elysee UI  →  http://127.0.0.1:${p}/`)
   console.log(`账本     →  ${path.resolve(file)}`)
 }
