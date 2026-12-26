@@ -23,3 +23,27 @@ Thumbs.db
 # 临时
 _snapshot.txt
 *.tmp
+
+# SQLite 与 WAL/SHM
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+
+# MCP 本机运行状态
+mcp/ledgers/sessions-index.json
+mcp/ledgers/window-cursors.json
+mcp/ledgers/corpus.config.json
+mcp/ledgers/*.state.md
+mcp/ledgers/state-history/
+
+# 桌面端构建产物与依赖
+desktop/dist/
+desktop/out/
+desktop/node_modules/
+*.exe
+
+# Krita 源档与根原画暂存（前端实际引用 ui/elysee-*.png，桌面端图标位于 desktop/assets/）
+*.kra
+*.kra~
+/elysee.png
