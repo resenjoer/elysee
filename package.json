@@ -1,6 +1,6 @@
 {
   "name": "elysee",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Elysee — 以账本为中心的 agent harness；账本语言为 ELYS",
   "type": "module",
   "private": true,

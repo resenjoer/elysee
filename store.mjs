@@ -10,6 +10,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { serializeRecord, parseLine, flatten } from './line.mjs'
 import { VERSION, checkRecord } from './spec.mjs'
 
@@ -20,7 +21,7 @@ export class ElysStore {
   #file
   #idxFile
   #lastSeq = 0
-  #bytes = 0
+  #fileSize = 0
   #anchors = [] // [{seq, offset}]
 
   constructor(file) {
@@ -39,15 +40,22 @@ export class ElysStore {
 
   static open(file) {
     if (!fs.existsSync(file)) throw new Error('not found: ' + file)
-    const head = fs.readFileSync(file, 'utf8').slice(0, 32).split('\n')[0].trim()
-    if (head && !head.startsWith('elys/')) {
-      throw new Error(`not an ELYS file (header="${head}")`)
-    }
     const st = new ElysStore(file)
     st.#openFd()
-    st.#scanTail()
-    st.#loadIndex()
-    return st
+    try {
+      const hbuf = Buffer.alloc(64)
+      const n = fs.readSync(st.#fd, hbuf, 0, 64, 0)
+      const head = hbuf.toString('utf8', 0, n).split('\n')[0].trim()
+      if (head && !head.startsWith('elys/')) {
+        throw new Error(`not an ELYS file (header="${head}")`)
+      }
+      st.#scanTail()
+      st.#loadIndex()
+      return st
+    } catch (e) {
+      try { fs.closeSync(st.#fd) } catch {}
+      throw e
+    }
   }
 
   #openFd() {
@@ -58,13 +66,13 @@ export class ElysStore {
 
   #scanTail() {
     const size = fs.fstatSync(this.#fd).size
-    this.#bytes = size
+    this.#fileSize = size
     if (size === 0) return
     // 从文件尾向后逐块扫描，直到找到一条完整记录的行头。
     // 不能用固定窗口：单条记录可能超过窗口（args 可存大 JSON），
     // 那样会错过 lastSeq → 下次 append 重复分配 seq。
     let pos = size
-    let carry = ''
+    let carryBuf = Buffer.alloc(0)
     const CHUNK = 256 * 1024
     // 文件尾无换行 → 最后一行是未完成的半行，必须跳过（否则 lastSeq 会被污染）
     const lastByte = Buffer.alloc(1)
@@ -75,12 +83,17 @@ export class ElysStore {
       pos -= take
       const buf = Buffer.alloc(take)
       fs.readSync(this.#fd, buf, 0, take, pos)
-      const text = buf.toString('utf8') + carry
-      const lines = text.split('\n')
-      const keepFirst = pos > 0
-      const complete = keepFirst ? lines.slice(1) : lines
+      const combined = carryBuf.length ? Buffer.concat([buf, carryBuf]) : buf
+      let slice = combined
+      if (pos > 0) {
+        const nl = combined.indexOf(0x0a)
+        if (nl < 0) { carryBuf = combined; continue }
+        carryBuf = combined.subarray(0, nl)
+        slice = combined.subarray(nl + 1)
+      }
+      const dec = new StringDecoder('utf8')
+      const complete = (dec.write(slice) + dec.end()).split('\n')
       if (skipTail && complete.length) { complete.pop(); skipTail = false }
-      carry = lines[0]
       for (let i = complete.length - 1; i >= 0; i--) {
         const ln = complete[i].trim()
         if (!ln || ln.startsWith('elys/')) continue
@@ -94,16 +107,30 @@ export class ElysStore {
 
   #loadIndex() {
     if (!fs.existsSync(this.#idxFile)) return
-    const lines = fs.readFileSync(this.#idxFile, 'utf8').split('\n')
-    for (const ln of lines) {
-      const m = ln.match(/^(\d+)\t(\d+)$/)
-      if (m) this.#anchors.push({ seq: Number(m[1]), offset: Number(m[2]) })
+    try {
+      const lines = fs.readFileSync(this.#idxFile, 'utf8').split('\n')
+      const anchors = []
+      for (const raw of lines) {
+        const ln = raw.trim()
+        if (!ln) continue
+        const m = ln.match(/^(\d+)\t(\d+)$/)
+        if (!m) throw new Error('corrupt index line')
+        const seq = Number(m[1])
+        const offset = Number(m[2])
+        if (offset >= this.#fileSize || (this.#lastSeq > 0 && seq > this.#lastSeq)) {
+          throw new Error('index out of bounds')
+        }
+        anchors.push({ seq, offset })
+      }
+      this.#anchors = anchors
+    } catch {
+      this.rebuildIndex()
     }
   }
 
   rebuildIndex() {
     this.#anchors = []
-    let offset = VERSION.length + 1
+    let offset = 0
     const data = fs.readFileSync(this.#file, 'utf8')
     for (const raw of data.split('\n')) {
       if (!raw) continue
@@ -119,10 +146,34 @@ export class ElysStore {
 
   #writeIndex() {
     const body = this.#anchors.map((a) => `${a.seq}\t${a.offset}`).join('\n') + '\n'
-    fs.writeFileSync(this.#idxFile, body, 'utf8')
+    const tmp = `${this.#idxFile}.tmp.${process.pid}`
+    fs.writeFileSync(tmp, body, 'utf8')
+    fs.renameSync(tmp, this.#idxFile)
   }
 
   /* ---------- 写 ---------- */
+
+  #syncGrowth(curSize) {
+    const len = curSize - this.#fileSize
+    const buf = Buffer.alloc(len)
+    let off = 0
+    while (off < len) {
+      const n = fs.readSync(this.#fd, buf, off, len - off, this.#fileSize + off)
+      if (n <= 0) break
+      off += n
+    }
+    const dec = new StringDecoder('utf8')
+    const lines = (dec.write(buf.subarray(0, off)) + dec.end()).split('\n')
+    lines.pop() // 仅采纳已换行结束的完整行
+    for (const raw of lines) {
+      const m = raw.trim().match(/^(\d+)\s/)
+      if (m) {
+        const s = Number(m[1])
+        if (s > this.#lastSeq) this.#lastSeq = s
+      }
+    }
+    this.#fileSize = curSize
+  }
 
   /** @returns {number} 分配的 seq */
   append(rec, { validate = false } = {}) {
@@ -130,14 +181,19 @@ export class ElysStore {
       const errs = checkRecord(rec)
       if (errs.length) throw new Error('invalid record: ' + errs.join('; '))
     }
+    const curSize = fs.fstatSync(this.#fd).size
+    if (curSize > this.#fileSize) this.#syncGrowth(curSize)
+    else if (curSize < this.#fileSize) { this.#lastSeq = 0; this.#scanTail() }
+
     const seq = this.#lastSeq + 1
     const line = serializeRecord(seq, rec) + '\n'
+    const byteLen = Buffer.byteLength(line, 'utf8')
     fs.writeSync(this.#fd, line, null, 'utf8')
     if (seq % ANCHOR_EVERY === 1) {
-      this.#anchors.push({ seq, offset: this.#bytes })
+      this.#anchors.push({ seq, offset: this.#fileSize })
       this.#writeIndex()
     }
-    this.#bytes += Buffer.byteLength(line, 'utf8')
+    this.#fileSize += byteLen
     this.#lastSeq = seq
     return seq
   }
@@ -154,7 +210,7 @@ export class ElysStore {
 
   get file() { return this.#file }
   get lastSeq() { return this.#lastSeq }
-  get bytes() { return this.#bytes }
+  get bytes() { return this.#fileSize }
 
   readAll() {
     // 分块读，避免大文件一次进内存（每块 4 MB）
@@ -164,11 +220,12 @@ export class ElysStore {
     let pos = 0
     let carry = ''
     const buf = Buffer.alloc(CHUNK)
+    const dec = new StringDecoder('utf8')
     while (pos < size) {
       const n = fs.readSync(this.#fd, buf, 0, Math.min(CHUNK, size - pos), pos)
       if (n <= 0) break
       pos += n
-      const text = carry + buf.toString('utf8', 0, n)
+      const text = carry + dec.write(buf.subarray(0, n))
       const lines = text.split('\n')
       carry = lines.pop() // 最后一段可能不完整，留到下一块
       for (const raw of lines) {
@@ -177,6 +234,7 @@ export class ElysStore {
         try { out.push(flatten(parseLine(ln))) } catch { /* 坏行跳过，由 recover 报告 */ }
       }
     }
+    carry += dec.end()
     const last = carry.trim()
     if (last && !last.startsWith('elys/')) {
       try { out.push(flatten(parseLine(last))) } catch {}
@@ -230,7 +288,7 @@ export class ElysStore {
       const rw = fs.openSync(this.#file, 'r+')
       try { fs.ftruncateSync(rw, keep) } finally { fs.closeSync(rw) }
       this.#openFd()
-      this.#bytes = keep
+      this.#fileSize = keep
       this.#scanTail()
     }
     return {

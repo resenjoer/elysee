@@ -710,3 +710,25 @@ npm test                → 893 通过 / 0 失败（36 组测试 + demo.elys）
 npm run lint:portable   → ✅ 扫描 49 模块，0 违规；账本无反斜杠路径
 mcp/ 离线测试套件       → test-mcp / test-pulse / test-corpus / test-rag / test-corpus-rag 全部通过
 ```
+
+---
+
+## 二十二、Elysee v1.0.0 正式版加固与桌面端收口（2026-12-26）
+
+### 交付摘要
+
+| 轨道 | 内容 | 关键文件 |
+|---|---|---|
+| **存储与网络/沙箱底座** | `store.mjs` 64B 文件头校验、`StringDecoder` 消除多字节 UTF-8 跨块撕裂、`.idx` 原子写与损坏自愈、同进程并发 `append` 增量同步防 `seq` 碰撞；`adapter.mjs` 用 `AbortSignal.any` 修复超时短路、补齐流式首包前重试与 chunk 空闲超时、修复 `isRetryable` 误重试 Abort 与 `listModels` 校验并统一中文错诊；`sandbox.mjs` / `shell.mjs` 修复 `isInside` 边界、新增 `isInsideReal` / `samePath` / `cleanChildEnv` 脱敏环境变量与受保护 `.elys` 拦截 | `store.mjs`、`adapter.mjs`、`sandbox.mjs`、`shell.mjs`、`test-v1-core.mjs`（50 项） |
+| **自指账本防雪崩与运维 API** | 新增内置只读 `read_ledger` 结构化账本查询工具，`read_file` / `write_file` / `exec` 全面拦护活跃 `.elys`/`.idx`（根治自指反斜杠雪崩）；`read_file` 增补二进制 NUL 探测与定长窗口读取；`loop.mjs`/`loop-tools.mjs`/`subagent.mjs` 贯通 `signal` 中止与 `EVENTS.TRUNCATED`；修复 `/api/turn/stream` 并发 409 误杀与 `readBody` 挂起；新增 `/api/health`、`/api/diagnostics`、`/api/ledger/validate`、`/api/ledger/backup` | `loop.mjs`、`loop-tools.mjs`、`subagent.mjs`、`web.mjs`、`test-v1-web.mjs`（32 项） |
+| **Electron 正式版壳与前端 UX** | 统一升版 `1.0.0` 并补齐 Windows `NSIS` 安装器目标；`before-quit` 异步等待 `closeServer()`（含 3s 超时保护 `lifecycle.flush()`）、补齐 `unhandledRejection` / `render-process-gone` 崩溃恢复与托盘偏好 IPC；前端保持零 `innerHTML`，新增无 Key 首启引导、发送失败保输入、Key 显隐与红绿延迟测活、全局 `Esc` 优先停流、消息重试/编辑/长代码折叠、26px 低噪状态底栏、系统诊断/体检/一键备份弹窗及 `?` 快捷键体系 | `package.json`、`desktop/{package.json,main.mjs,preload.cjs}`、`ui/{index.html,style.css,app.js,md.js}` |
+
+### 全量验证
+
+```
+npm test                → 986 通过 / 0 失败（38 组测试 + demo.elys）
+npm run lint:portable   → ✅ 扫描 49 模块，0 违规；账本无反斜杠路径
+§6.4 无墙自检           → ✅ 0 命中；ui/*.js 零 innerHTML（0 命中）
+内核 4 文件规模         → store(268) + viewport(375) + loop(294) + validate(99) = 1,036 行（≤ 1,500）
+mcp/ 离线测试套件       → 5 组全部 ALL PASS
+```

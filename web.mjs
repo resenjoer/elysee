@@ -20,14 +20,38 @@ import { toJsonl, toFinetune } from './export.mjs'
 import { Loop } from './loop.mjs'
 import { OpenAICompatAdapter, resolveKey } from './adapter.mjs'
 import { makeShellTool } from './shell.mjs'
-import { isInside, BACKENDS, probeSandbox, makeRunner } from './sandbox.mjs'
+import * as sandbox from './sandbox.mjs'
 import { fork, forkPointOf, visible, ownRecords } from './branch.mjs'
 import { pendingRecords } from './consolidate.mjs'
 import { createLifecycle } from './lifecycle.mjs'
 import { resolveStored } from './paths.mjs'
+import { validate } from './validate.mjs'
+
+const { isInside, BACKENDS, probeSandbox, makeRunner } = sandbox
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const UI_DIR = path.join(HERE, 'ui')
+
+let APP_VERSION = '1.0.0'
+try {
+  const pkg = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8'))
+  if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
+    APP_VERSION = pkg.version.trim()
+  }
+} catch { /* fallback 1.0.0 */ }
+
+const checkInside = (target, root) => (
+  typeof sandbox.isInsideReal === 'function'
+    ? sandbox.isInsideReal(target, root)
+    : isInside(target, root)
+)
+
+const pathsEqual = (a, b) => {
+  if (!a || !b) return false
+  if (typeof sandbox.samePath === 'function') return sandbox.samePath(a, b)
+  const norm = (p) => path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  return norm(a) === norm(b)
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -117,11 +141,46 @@ export function summarize(records) {
 /* ---------- 工具 ---------- */
 
 function readBody(req) {
-  return new Promise((resolve) => {
-    let body = ''
-    req.on('data', (c) => { body += c; if (body.length > 2e6) req.destroy() })
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let bytes = 0
+    const chunks = []
+    const fail = (msg, status) => {
+      if (settled) return
+      settled = true
+      const err = new Error(msg)
+      err.status = status
+      reject(err)
+    }
+    req.on('data', (c) => {
+      if (settled) return
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c)
+      bytes += buf.length
+      if (bytes > 2 * 1024 * 1024) {
+        req.pause?.()
+        fail('请求体超过 2MB 上限', 413)
+        return
+      }
+      chunks.push(buf)
+    })
     req.on('end', () => {
-      try { resolve(JSON.parse(body || '{}')) } catch { resolve({}) }
+      if (settled) return
+      settled = true
+      const raw = Buffer.concat(chunks).toString('utf8').trim()
+      if (!raw) return resolve({})
+      try {
+        resolve(JSON.parse(raw))
+      } catch {
+        const err = new Error('非法 JSON 请求体')
+        err.status = 400
+        reject(err)
+      }
+    })
+    req.on('error', (err) => fail(err?.message || '请求读取失败', 400))
+    req.on('close', () => {
+      if (!settled && !req.complete) {
+        fail('请求连接已提前关闭', 400)
+      }
     })
   })
 }
@@ -255,21 +314,44 @@ function execFileAsync(bin, args, opts) {
   })
 }
 
-function makeTools(workspace, approvalMode = 'ask_exec', sandboxBackend = 'workspace') {
+function makeTools(workspace, approvalMode = 'ask_exec', sandboxBackend = 'workspace', activeFile = null) {
   const unrestricted = sandboxBackend === 'none'
+  const resolvedActive = activeFile ? path.resolve(activeFile) : null
+  const ledgerDir = resolvedActive ? path.dirname(resolvedActive) : null
+  const protectedFiles = resolvedActive ? [resolvedActive, resolvedActive + '.idx'] : []
+
+  const isProtectedLedgerPath = (targetPath) => {
+    if (!resolvedActive || !targetPath) return false
+    const candidates = [path.resolve(targetPath)]
+    try { candidates.push(fs.realpathSync(targetPath)) } catch { /* ignore nonexistent */ }
+    const activeReal = (() => { try { return fs.realpathSync(resolvedActive) } catch { return resolvedActive } })()
+    const idxReal = (() => { try { return fs.realpathSync(resolvedActive + '.idx') } catch { return resolvedActive + '.idx' } })()
+    const dirReal = (() => { try { return fs.realpathSync(ledgerDir) } catch { return ledgerDir } })()
+
+    for (const cand of candidates) {
+      if (pathsEqual(cand, resolvedActive) || pathsEqual(cand, resolvedActive + '.idx')) return true
+      if (pathsEqual(cand, activeReal) || pathsEqual(cand, idxReal)) return true
+      const lower = cand.toLowerCase()
+      if ((lower.endsWith('.elys') || lower.endsWith('.elys.idx')) && ledgerDir) {
+        if (checkInside(cand, ledgerDir) || checkInside(cand, dirReal)) return true
+      }
+    }
+    return false
+  }
+
   let execTool
   if (sandboxBackend === 'none') {
-    const shellTool = makeShellTool({ workspace, mode: 'full' })
+    const shellTool = makeShellTool({ workspace, mode: 'full', protectedFiles })
     execTool = approvalMode === 'auto'
       ? { ...shellTool, effects: 'write' }
       : { ...shellTool, effects: 'destructive' }
   } else if (sandboxBackend === 'workspace') {
-    const shellTool = makeShellTool({ workspace, mode: 'workspace' })
+    const shellTool = makeShellTool({ workspace, mode: 'workspace', protectedFiles })
     execTool = approvalMode === 'ask_exec'
       ? { ...shellTool, effects: 'destructive' }
       : shellTool
   } else if (sandboxBackend === 'docker' || sandboxBackend === 'bwrap' || sandboxBackend === 'seatbelt') {
-    const runSandboxed = makeRunner({ backend: sandboxBackend, workspace })
+    const runSandboxed = makeRunner({ backend: sandboxBackend, workspace, protectedFiles })
     const maxOutput = 8000
     execTool = {
       effects: approvalMode === 'ask_exec' ? 'destructive' : 'write',
@@ -283,14 +365,22 @@ function makeTools(workspace, approvalMode = 'ask_exec', sandboxBackend = 'works
         },
         required: ['cmd'],
       },
-      run: async ({ cmd, cwd }) => {
+      run: async ({ cmd, cwd }, { signal } = {}) => {
         if (!cmd || typeof cmd !== 'string') throw new Error('缺少 cmd')
         if (cwd) {
           const workdir = path.resolve(workspace, cwd)
-          if (!isInside(workdir, workspace)) throw new Error('工作区限制：cwd 越界 ' + workdir)
+          if (!checkInside(workdir, workspace)) throw new Error('工作区限制：cwd 越界 ' + workdir)
+        }
+        if (protectedFiles.length && typeof sandbox.checkInWorkspace === 'function') {
+          const guard = sandbox.checkInWorkspace(cmd, workspace, { protectedFiles })
+          if (!guard.ok) {
+            const err = new Error('工作区限制：' + guard.reason)
+            err.code = 'BLOCKED'
+            throw err
+          }
         }
         const started = Date.now()
-        const out = await runSandboxed(cmd, { cwd })
+        const out = await runSandboxed(cmd, { cwd, signal, protectedFiles })
         const text = (out.stdout || '') + (out.stderr ? '\n[stderr]\n' + out.stderr : '')
         const truncated = text.length > maxOutput
         return {
@@ -313,19 +403,75 @@ function makeTools(workspace, approvalMode = 'ask_exec', sandboxBackend = 'works
       parameters: { type: 'object', properties: { dir: { type: 'string' } } },
       run: ({ dir }) => {
         const target = path.resolve(workspace, dir || '.')
-        if (!unrestricted && !isInside(target, workspace)) throw new Error('工作区限制：越界 ' + (dir || '.'))
+        if (!unrestricted && !checkInside(target, workspace)) throw new Error('工作区限制：越界 ' + (dir || '.'))
         return fs.readdirSync(target).slice(0, 200)
       },
     },
     read_file: {
       effects: 'readonly',
-      description: '读取文本文件（最多 12000 字符）',
-      parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
-      run: ({ name }) => {
-        const f = path.resolve(workspace, name)
-        // 用路径关系判断，不用字符串前缀（/work-evil 会被 /work 误判为内部）
-        if (!unrestricted && !isInside(f, workspace)) throw new Error('工作区限制：越界 ' + name)
-        return fs.readFileSync(f, 'utf8').slice(0, 12000)
+      description: '读取工作区内的文本文件（定长窗口读取，默认最多 12000 字符；支持 offset / limit）',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '相对于工作区的文件路径' },
+          offset: { type: 'number', description: '读取起始字节偏移，默认 0' },
+          limit: { type: 'number', description: '最多返回字符数，默认 12000，上限 12000' },
+        },
+        required: ['name'],
+      },
+      run: ({ name, path: filePath, offset = 0, limit = 12000 }) => {
+        const rel = name ?? filePath
+        if (!rel || typeof rel !== 'string') throw new Error('缺少文件名 name')
+        const f = path.resolve(workspace, rel)
+        if (isProtectedLedgerPath(f)) {
+          const err = new Error('禁止直接读取原始 .elys 账本文件以防转义膨胀，请改用 read_ledger 或 read_artifact 工具')
+          err.code = 'BLOCKED'
+          throw err
+        }
+        // 用路径关系与 realpath 判断，防工作区外越界与 symlink 逃逸
+        if (!unrestricted && !checkInside(f, workspace)) {
+          const err = new Error('工作区限制：越界 ' + rel)
+          err.code = 'BLOCKED'
+          throw err
+        }
+        if (!fs.existsSync(f)) {
+          const err = new Error('ENOENT: 文件不存在 ' + rel)
+          err.code = 'ENOENT'
+          throw err
+        }
+        const st = fs.statSync(f)
+        if (st.isDirectory()) {
+          throw new Error('目标是目录，不能作为文件读取: ' + rel)
+        }
+        const totalBytes = st.size
+        const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0))
+        const safeLimit = Math.min(12000, Math.max(1, Math.trunc(Number(limit) || 12000)))
+        const fd = fs.openSync(f, 'r')
+        try {
+          const probeLen = Math.min(4096, totalBytes)
+          if (probeLen > 0) {
+            const probeBuf = Buffer.alloc(probeLen)
+            fs.readSync(fd, probeBuf, 0, probeLen, 0)
+            if (probeBuf.includes(0)) {
+              const err = new Error(`拒绝读取二进制文件: ${rel}（前 4KB 检测到 NUL 字节）`)
+              err.code = 'BINARY_FILE'
+              throw err
+            }
+          }
+          if (safeOffset >= totalBytes) {
+            return { path: rel, content: '', truncated: false, totalBytes }
+          }
+          const maxReadBytes = Math.min(totalBytes - safeOffset, safeLimit * 4)
+          const buf = Buffer.alloc(maxReadBytes)
+          const n = fs.readSync(fd, buf, 0, maxReadBytes, safeOffset)
+          const decoded = buf.toString('utf8', 0, n)
+          const content = decoded.length > safeLimit ? decoded.slice(0, safeLimit) : decoded
+          const readBytes = Buffer.byteLength(content, 'utf8')
+          const truncated = (safeOffset + readBytes) < totalBytes
+          return { path: rel, content, truncated, totalBytes }
+        } finally {
+          fs.closeSync(fd)
+        }
       },
     },
     write_file: {
@@ -344,12 +490,25 @@ function makeTools(workspace, approvalMode = 'ask_exec', sandboxBackend = 'works
       run: ({ name, path: filePath, content }) => {
         const rel = name ?? filePath
         if (!rel || typeof rel !== 'string') throw new Error('缺少文件名 name')
+        if (typeof content !== 'string') {
+          const err = new Error('缺少有效的字符串参数 content（禁止隐式清空或写入空文件）')
+          err.code = 'INVALID_ARGS'
+          throw err
+        }
         const f = path.resolve(workspace, rel)
-        if (!unrestricted && !isInside(f, workspace)) throw new Error('工作区限制：越界 ' + rel)
+        if (isProtectedLedgerPath(f)) {
+          const err = new Error('禁止直接修改或覆盖原始 .elys 账本文件')
+          err.code = 'BLOCKED'
+          throw err
+        }
+        if (!unrestricted && !checkInside(f, workspace)) {
+          const err = new Error('工作区限制：越界 ' + rel)
+          err.code = 'BLOCKED'
+          throw err
+        }
         fs.mkdirSync(path.dirname(f), { recursive: true })
-        const text = String(content ?? '')
-        fs.writeFileSync(f, text, 'utf8')
-        return { ok: true, path: rel, bytes: Buffer.byteLength(text, 'utf8') }
+        fs.writeFileSync(f, content, 'utf8')
+        return { ok: true, path: rel, bytes: Buffer.byteLength(content, 'utf8') }
       },
     },
     exec: execTool,
@@ -368,19 +527,22 @@ function parseNonNegInt(raw) {
 function createTurnRunner({ getFile, getWorkspace, getApprovalMode, getSandboxBackend, getMaxSteps, getMaxToolCalls, getLifecycle, getAdapter, createApprove }) {
   let running = false
   let controller = null
+  let currentToken = null
   return {
     get running() { return running },
-    abort() {
+    abort(expectedToken) {
       if (!running || !controller) return false
+      if (expectedToken !== undefined && expectedToken !== currentToken) return false
       controller.abort()
       return true
     },
     async run(text, optsOrOnEvent) {
       if (running) { const e = new Error('上一轮还没跑完'); e.code = 'BUSY'; throw e }
       const opts = typeof optsOrOnEvent === 'function' ? { onEvent: optsOrOnEvent } : (optsOrOnEvent || {})
-      const { onEvent, branch } = opts
+      const { onEvent, branch, token } = opts
       running = true
       controller = new AbortController()
+      currentToken = token ?? Symbol('turn')
       const file = getFile()
       const workspace = getWorkspace()
       const approvalMode = getApprovalMode ? getApprovalMode() : 'ask_exec'
@@ -393,7 +555,7 @@ function createTurnRunner({ getFile, getWorkspace, getApprovalMode, getSandboxBa
         budget.approve = createApprove({ signal: controller.signal, onEvent })
       }
       const loop = new Loop({
-        store: st, model: getAdapter(), tools: makeTools(workspace, approvalMode, sandboxBackend),
+        store: st, model: getAdapter(), tools: makeTools(workspace, approvalMode, sandboxBackend, file),
         artifactDir: path.join(path.dirname(file), 'artifacts'),
         budget,
         lifecycle: getLifecycle ? getLifecycle() : undefined,
@@ -407,6 +569,7 @@ function createTurnRunner({ getFile, getWorkspace, getApprovalMode, getSandboxBa
       } finally {
         running = false
         controller = null
+        currentToken = null
       }
     },
   }
@@ -415,6 +578,7 @@ function createTurnRunner({ getFile, getWorkspace, getApprovalMode, getSandboxBa
 /* ---------- 服务器 ---------- */
 
 export function createServer({ file, port = 4317, workspace, configPath, adapterFactory } = {}) {
+  const startedAt = Date.now()
   let activeFile = path.resolve(file)
   let activeBranch = 'main'
   const dir = path.dirname(activeFile)
@@ -623,7 +787,9 @@ export function createServer({ file, port = 4317, workspace, configPath, adapter
   }
 
   const json = (res, data, code = 200) => {
-    res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+    if (code === 413) headers.connection = 'close'
+    res.writeHead(code, headers)
     res.end(JSON.stringify(data))
   }
 
@@ -640,24 +806,41 @@ export function createServer({ file, port = 4317, workspace, configPath, adapter
         const branch = resolveBranch(readAllRecords(), body.branch)
         try {
           const { r, st, loop } = await runner.run(text, { branch })
-          const recs = st.readAll()
+          let recs
+          try {
+            recs = st.readAll()
+          } finally {
+            st.close()
+          }
           const answer = recs
             .filter((x) => x.cls === 'note' && x.role === 'assistant' && x.in === r.turnId)
             .map((x) => String(x.val)).join('\n')
           const calls = recs.filter((x) => x.cls === 'call' && x.in === r.turnId).map((x) => x.tool)
-          st.close()
-          return json(res, { ok: true, turnId: r.turnId, steps: r.steps, stop: r.stopReason, answer, calls, tokens: loop.lastProjection?.tokens, branch })
+          return json(res, {
+            ok: true, turnId: r.turnId, steps: r.steps, stop: r.stopReason, answer, calls,
+            tokens: loop.lastProjection?.tokens, branch,
+            elapsedMs: r.elapsedMs, cacheHit: r.cacheHit, cacheMiss: r.cacheMiss,
+            promptTokens: r.promptTokens, completionTokens: r.completionTokens,
+          })
         } catch (e) {
-          if (e.code === 'BUSY') return json(res, { error: String(e.message) }, 409)
+          if (e.code === 'BUSY') return json(res, { error: String(e.message), code: 'BUSY' }, 409)
           return json(res, { ok: false, error: String(e.message || e) }, 500)
         }
       }
 
       if (p === '/api/turn/stream' && req.method === 'POST') {
+        if (runner.running) {
+          return json(res, { ok: false, error: '当前已有对话正在生成中，请等待完成或先点击停止', code: 'BUSY' }, 409)
+        }
         const body = await readBody(req)
         const text = String(body.text || '').trim()
         if (!text) return json(res, { error: 'text 为空' }, 400)
         const branch = resolveBranch(readAllRecords(), body.branch)
+        if (runner.running) {
+          return json(res, { ok: false, error: '当前已有对话正在生成中，请等待完成或先点击停止', code: 'BUSY' }, 409)
+        }
+        const runToken = Symbol('stream-turn')
+        const abortThisRun = () => { runner.abort(runToken) }
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache', connection: 'keep-alive',
@@ -665,15 +848,26 @@ export function createServer({ file, port = 4317, workspace, configPath, adapter
         const send = (event, data) => {
           try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`) } catch { /* 客户端已断 */ }
         }
-        req.on('close', () => { runner.abort() })
+        res.on('close', () => {
+          if (!res.writableEnded) abortThisRun()
+        })
         try {
-          const { r, st, loop } = await runner.run(text, { branch, onEvent: (e) => send(e.type, e) })
-          const recs = st.readAll()
+          const { r, st, loop } = await runner.run(text, { branch, token: runToken, onEvent: (e) => send(e.type, e) })
+          let recs
+          try {
+            recs = st.readAll()
+          } finally {
+            st.close()
+          }
           const answer = recs.filter((x) => x.cls === 'note' && x.role === 'assistant' && x.in === r.turnId).map((x) => String(x.val)).join('\n')
-          st.close()
-          send('done', { ok: true, turnId: r.turnId, steps: r.steps, stop: r.stopReason, answer, tokens: loop.lastProjection?.tokens ?? null, branch })
+          send('done', {
+            ok: true, turnId: r.turnId, steps: r.steps, stop: r.stopReason, answer,
+            tokens: loop.lastProjection?.tokens ?? null, branch,
+            elapsedMs: r.elapsedMs, cacheHit: r.cacheHit, cacheMiss: r.cacheMiss,
+            promptTokens: r.promptTokens, completionTokens: r.completionTokens,
+          })
         } catch (e) {
-          send('error', { ok: false, error: String(e.message || e) })
+          send('error', { ok: false, error: String(e.message || e), code: e.code })
         }
         return res.end()
       }
@@ -944,20 +1138,26 @@ export function createServer({ file, port = 4317, workspace, configPath, adapter
         const testModel = (typeof b.model === 'string' && b.model.trim())
           ? b.model.trim()
           : effectiveModel()
-        const testKey = (typeof b.apiKey === 'string' && b.apiKey.trim())
-          ? b.apiKey.trim()
+        const hasExplicitKey = Object.prototype.hasOwnProperty.call(b, 'apiKey')
+        const testKey = hasExplicitKey
+          ? (typeof b.apiKey === 'string' ? b.apiKey.trim() : '')
           : effectiveKeyInfo().apiKey
+        const started = Date.now()
+        if (!testKey) {
+          return json(res, { ok: false, ms: Date.now() - started, error: '未配置 API Key，请先填写或保存 apiKey 后再测试' }, 400)
+        }
         try {
           const adapter = new OpenAICompatAdapter({
-            apiKey: testKey || undefined,
+            apiKey: testKey,
             baseUrl: testBaseUrl,
             model: testModel,
             timeoutMs: 15000,
           })
           const models = await adapter.listModels()
-          return json(res, { ok: true, models })
+          return json(res, { ok: true, ms: Date.now() - started, models })
         } catch (e) {
-          return json(res, { ok: false, error: String(e.message || e) }, 400)
+          const detail = e?.cause?.message ? `${e.message} (${e.cause.message})` : String(e?.message || e)
+          return json(res, { ok: false, ms: Date.now() - started, error: detail }, 400)
         }
       }
 
@@ -1230,10 +1430,117 @@ export function createServer({ file, port = 4317, workspace, configPath, adapter
         return json(res, { ok: true, fixed: r.fixed, callIds: r.callIds })
       }
 
+      /* ---- 运维健康与账本校验/备份 ---- */
+      if (p === '/api/health' && req.method === 'GET') {
+        return json(res, {
+          ok: true,
+          version: APP_VERSION,
+          uptimeMs: Date.now() - startedAt,
+          running: runner.running,
+          ledger: path.basename(activeFile),
+          workspace: activeWorkspace,
+        })
+      }
+
+      if (p === '/api/diagnostics' && req.method === 'GET') {
+        const exists = fs.existsSync(activeFile)
+        const bytes = exists ? fs.statSync(activeFile).size : 0
+        const recs = exists ? readAllRecords() : []
+        const validation = exists
+          ? validate(fs.readFileSync(activeFile, 'utf8'))
+          : { ok: true, count: 0, errors: [], warnings: ['账本文件尚未创建'] }
+        const baseUrl = effectiveBaseUrl()
+        const provider = hasCustomAdapter ? 'custom' : (baseUrl.includes('deepseek') ? 'deepseek' : 'openai-compat')
+        return json(res, {
+          ok: true,
+          version: APP_VERSION,
+          node: process.version,
+          uptimeMs: Date.now() - startedAt,
+          ledger: {
+            name: path.basename(activeFile),
+            file: activeFile,
+            bytes,
+            records: recs.length,
+          },
+          validation,
+          sandbox: {
+            mode: cfg.sandboxBackend,
+            supported: probeSandbox(),
+          },
+          model: {
+            provider,
+            baseUrl,
+            model: effectiveModel(),
+            hasKey: Boolean(effectiveKeyInfo().apiKey),
+          },
+          memory: {
+            rules: listRules(recs).length,
+            profile: listProfile(recs, { minLevel: 0 }).length,
+            pending: pendingRecords(recs).length,
+          },
+        })
+      }
+
+      if (p === '/api/ledger/validate' && req.method === 'GET') {
+        if (!fs.existsSync(activeFile)) {
+          return json(res, {
+            ok: false,
+            file: activeFile,
+            errors: ['账本文件不存在'],
+            warnings: [],
+            stats: { count: 0, bytes: 0, lines: 0 },
+          })
+        }
+        const rawText = fs.readFileSync(activeFile, 'utf8')
+        const st = fs.statSync(activeFile)
+        const v = validate(rawText)
+        const recs = readAllRecords()
+        const lines = rawText.split(/\r?\n/).filter(Boolean).length
+        return json(res, {
+          ok: v.ok,
+          file: activeFile,
+          errors: v.errors,
+          warnings: v.warnings,
+          stats: {
+            count: v.count,
+            bytes: st.size,
+            lines,
+            ...summarize(recs),
+          },
+        })
+      }
+
+      if (p === '/api/ledger/backup' && req.method === 'POST') {
+        if (!fs.existsSync(activeFile)) {
+          return json(res, { ok: false, error: '当前账本不存在，无法备份' }, 404)
+        }
+        const ledgerDir = path.dirname(activeFile)
+        const backupDir = path.join(ledgerDir, 'backups')
+        fs.mkdirSync(backupDir, { recursive: true })
+        const now = new Date()
+        const pad2 = (n) => String(n).padStart(2, '0')
+        const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`
+        const stem = path.basename(activeFile, '.elys')
+        let backupName = `${stem}-${stamp}.elys`
+        let backupFile = path.join(backupDir, backupName)
+        if (fs.existsSync(backupFile)) {
+          backupName = `${stem}-${stamp}-${String(now.getMilliseconds()).padStart(3, '0')}.elys`
+          backupFile = path.join(backupDir, backupName)
+        }
+        fs.copyFileSync(activeFile, backupFile)
+        const idxSrc = activeFile + '.idx'
+        if (fs.existsSync(idxSrc)) {
+          fs.copyFileSync(idxSrc, backupFile + '.idx')
+        }
+        const bytes = fs.statSync(backupFile).size
+        return json(res, { ok: true, name: backupName, backupFile, bytes })
+      }
+
       /* ---- 只读 ---- */
       if (p === '/api/state') {
         const { branch, recs } = readVisibleRecords(url.searchParams.get('branch'))
         return json(res, {
+          meta: { version: APP_VERSION },
           file: activeFile,
           exists: fs.existsSync(activeFile),
           currentLedger: path.basename(activeFile),
@@ -1396,7 +1703,12 @@ export function createServer({ file, port = 4317, workspace, configPath, adapter
             'cache-control': 'no-store',
           })
           if (!fs.existsSync(activeFile)) return res.end('elys/1\n')
-          return fs.createReadStream(activeFile).pipe(res)
+          const stream = fs.createReadStream(activeFile)
+          stream.on('error', () => {
+            if (!res.writableEnded) res.destroy()
+          })
+          res.on('close', () => { stream.destroy() })
+          return stream.pipe(res)
         }
         const { recs } = readVisibleRecords(url.searchParams.get('branch'))
         const body = fmt === 'ft' ? toJsonl(toFinetune(recs)) : toJsonl(recs)

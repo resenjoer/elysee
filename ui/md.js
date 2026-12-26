@@ -245,6 +245,10 @@ function appendInline(parent, text, depth = 0) {
 
 function renderCodeBlock(lang, code) {
   const wrap = el('div', 'md-codeblock');
+  const lineCount = code ? code.split('\n').length : 0;
+  const isLong = lineCount > 20;
+  if (isLong) wrap.classList.add('is-collapsed');
+
   const head = el('div', 'md-codehead');
   const langSpan = el('span', 'md-lang', lang || 'text');
   const btn = el('button', 'md-copy', '复制');
@@ -272,6 +276,17 @@ function renderCodeBlock(lang, code) {
 
   wrap.appendChild(head);
   wrap.appendChild(pre);
+
+  if (isLong) {
+    const toggle = el('button', 'md-code-toggle', `展开全部代码 (${lineCount} 行)`);
+    toggle.type = 'button';
+    toggle.addEventListener('click', () => {
+      const collapsed = wrap.classList.toggle('is-collapsed');
+      toggle.textContent = collapsed ? `展开全部代码 (${lineCount} 行)` : '收起代码';
+    });
+    wrap.appendChild(toggle);
+  }
+
   return wrap;
 }
 

@@ -39,6 +39,7 @@ let mainWindow = null
 let srv = null
 let tray = null
 let isQuitting = false
+let closingServerPromise = null
 
 /* ---------- 图标与资源路径 ---------- */
 
@@ -146,18 +147,42 @@ function resolveDefaultWorkspace(configPath) {
   return os.homedir()
 }
 
-function closeServer() {
+async function closeServer() {
+  if (closingServerPromise) return closingServerPromise
   if (!srv) return
   const target = srv
   srv = null
-  try {
-    if (typeof target.close === 'function') {
-      target.close()
-    } else if (target.server) {
-      if (typeof target.server.closeAllConnections === 'function') target.server.closeAllConnections()
-      if (typeof target.server.close === 'function') target.server.close()
+  closingServerPromise = (async () => {
+    try {
+      if (typeof target.close === 'function') {
+        let timedOut = false
+        await Promise.race([
+          Promise.resolve(target.close()),
+          new Promise((resolve) => setTimeout(() => {
+            timedOut = true
+            resolve()
+          }, 3000)),
+        ])
+        if (timedOut) {
+          logLine('closeServer timed out after 3000ms, forcing connection close')
+          try { target.server?.closeAllConnections?.() } catch { /* ignore */ }
+        }
+      } else if (target.server) {
+        if (typeof target.server.closeAllConnections === 'function') target.server.closeAllConnections()
+        if (typeof target.server.close === 'function') {
+          await Promise.race([
+            new Promise((resolve) => target.server.close(() => resolve())),
+            new Promise((resolve) => setTimeout(resolve, 3000)),
+          ])
+        }
+      }
+    } catch (err) {
+      logLine(`closeServer error: ${err?.message || err}`)
+    } finally {
+      closingServerPromise = null
     }
-  } catch { /* ignore */ }
+  })()
+  return closingServerPromise
 }
 
 function destroyTray() {
@@ -173,6 +198,12 @@ function showMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) return
   if (mainWindow.isMinimized()) mainWindow.restore()
   if (!mainWindow.isVisible()) mainWindow.show()
+  if (process.platform === 'win32') {
+    try {
+      mainWindow.setAlwaysOnTop(true)
+      mainWindow.setAlwaysOnTop(false)
+    } catch { /* ignore */ }
+  }
   mainWindow.focus()
 }
 
@@ -187,6 +218,12 @@ process.on('uncaughtException', (err) => {
       dialog.showErrorBox('Elysee 运行异常', `${err?.message || err}\n\n日志：${logPath}`)
     } catch { /* ignore */ }
   }
+})
+
+process.on('unhandledRejection', (reason) => {
+  const detail = reason?.stack || String(reason)
+  logLine(`unhandledRejection: ${detail}`)
+  console.error('[elysee-desktop] unhandledRejection:', reason)
 })
 
 /* ---------- 单实例锁与生命周期 ---------- */
@@ -208,15 +245,20 @@ if (!gotLock) {
     }
   })
 
-  app.on('before-quit', () => {
+  app.on('before-quit', (event) => {
     isQuitting = true
     destroyTray()
-    closeServer()
+    if (srv || closingServerPromise) {
+      event.preventDefault()
+      closeServer().finally(() => {
+        app.quit()
+      })
+    }
   })
 
   app.on('will-quit', () => {
     destroyTray()
-    closeServer()
+    if (srv) void closeServer()
   })
 
   app.whenReady().then(async () => {
@@ -269,7 +311,6 @@ if (!gotLock) {
     logLine(`local server listening at ${baseUrl}, workspace=${initWorkspace}`)
 
     const winState = loadWindowState(statePath)
-    let closeToTray = Boolean(winState.closeToTray)
 
     const windowIcon = loadNativeIcon(['elysee.png', 'elysee.ico'])
 
@@ -359,7 +400,7 @@ if (!gotLock) {
       writeJsonSafe(statePath, {
         ...lastNormalBounds,
         isMaximized: isMax,
-        closeToTray,
+        closeToTray: Boolean(winState.closeToTray),
       })
     }
     const scheduleSave = () => {
@@ -380,13 +421,41 @@ if (!gotLock) {
     win.on('close', (event) => {
       if (saveTimer) clearTimeout(saveTimer)
       persistWindowState()
-      if (!isQuitting && closeToTray && tray && !tray.isDestroyed()) {
+      if (!isQuitting && winState.closeToTray && tray && !tray.isDestroyed()) {
         event.preventDefault()
         win.hide()
       }
     })
     win.on('closed', () => {
       if (mainWindow === win) mainWindow = null
+    })
+    win.on('unresponsive', () => {
+      logLine('mainWindow unresponsive')
+    })
+    win.on('responsive', () => {
+      logLine('mainWindow responsive')
+    })
+    win.webContents.on('render-process-gone', async (_event, details) => {
+      const reason = details?.reason || 'unknown'
+      const exitCode = details?.exitCode ?? ''
+      logLine(`render-process-gone: reason=${reason} exitCode=${exitCode}`)
+      if (isQuitting || isSmokeMode || win.isDestroyed()) return
+      try {
+        const { response } = await dialog.showMessageBox(win, {
+          type: 'error',
+          title: 'Elysee 界面异常终止',
+          message: `渲染进程意外退出（${reason}）`,
+          detail: `您可以尝试立即重新加载界面恢复工作，或关闭窗口。\n日志：${logPath}`,
+          buttons: ['重新加载界面', '关闭'],
+          defaultId: 0,
+          cancelId: 1,
+        })
+        if (response === 0 && !win.isDestroyed()) {
+          win.webContents.reload()
+        }
+      } catch (err) {
+        logLine(`render-process-gone dialog error: ${err?.message || err}`)
+      }
     })
 
     /* ---------- Windows 右下角系统托盘 ---------- */
@@ -407,9 +476,9 @@ if (!gotLock) {
         {
           label: '关闭窗口时最小化到托盘',
           type: 'checkbox',
-          checked: closeToTray,
+          checked: Boolean(winState.closeToTray),
           click: (item) => {
-            closeToTray = Boolean(item.checked)
+            winState.closeToTray = Boolean(item.checked)
             persistWindowState()
             if (tray && !tray.isDestroyed()) tray.setContextMenu(buildTrayMenu())
           },
@@ -434,10 +503,10 @@ if (!gotLock) {
         { type: 'separator' },
         {
           label: '退出 Elysee',
-          click: () => {
+          click: async () => {
             isQuitting = true
             destroyTray()
-            closeServer()
+            await closeServer()
             app.quit()
           },
         },
@@ -547,6 +616,17 @@ if (!gotLock) {
       return shell.openPath(p)
     })
     ipcMain.handle('app:version', () => app.getVersion())
+    ipcMain.handle('desktop:getPrefs', () => ({
+      closeToTray: Boolean(winState.closeToTray),
+    }))
+    ipcMain.handle('desktop:setPrefs', (_e, patch) => {
+      if (patch && typeof patch === 'object' && Object.prototype.hasOwnProperty.call(patch, 'closeToTray')) {
+        winState.closeToTray = Boolean(patch.closeToTray)
+        persistWindowState()
+        if (tray && !tray.isDestroyed()) tray.setContextMenu(buildTrayMenu())
+      }
+      return { closeToTray: Boolean(winState.closeToTray) }
+    })
     ipcMain.handle('clipboard:writeText', (_e, text) => {
       try {
         clipboard.writeText(String(text ?? ''))
@@ -567,20 +647,28 @@ if (!gotLock) {
     const smokeMs = isSmokeMode ? Number(smokeRawGlobal.trim()) : 0
     if (smokeMs > 0) {
       win.webContents.once('did-finish-load', () => {
-        setTimeout(() => {
+        setTimeout(async () => {
           const title = win.isDestroyed() ? '' : win.getTitle()
           const hasTray = Boolean(tray && !tray.isDestroyed())
           console.log(`DESKTOP_SMOKE_OK port=${port} title=${title} tray=${hasTray} userData=${userDataDir}`)
           isQuitting = true
           destroyTray()
-          closeServer()
+          await closeServer()
           app.quit()
         }, smokeMs)
       })
     }
 
     let shown = false
+    let showFallbackTimer = null
+    const clearShowFallback = () => {
+      if (showFallbackTimer) {
+        clearTimeout(showFallbackTimer)
+        showFallbackTimer = null
+      }
+    }
     const showOnce = () => {
+      clearShowFallback()
       if (shown || win.isDestroyed()) return
       shown = true
       if (winState.isMaximized) win.maximize()
@@ -589,10 +677,11 @@ if (!gotLock) {
       logLine('window shown')
     }
     win.once('ready-to-show', showOnce)
-    setTimeout(showOnce, 2500)
+    win.once('closed', clearShowFallback)
+    showFallbackTimer = setTimeout(showOnce, 2500)
 
     await win.loadURL(baseUrl)
-  }).catch((err) => {
+  }).catch(async (err) => {
     const detail = err?.stack || String(err)
     logLine(`startup error: ${detail}`)
     console.error('[elysee-desktop] startup error:', err)
@@ -602,7 +691,7 @@ if (!gotLock) {
       } catch { /* ignore */ }
     }
     destroyTray()
-    closeServer()
+    await closeServer()
     app.quit()
   })
 }

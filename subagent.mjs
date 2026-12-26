@@ -28,11 +28,15 @@ export const SUBAGENT_TOOL = 'spawn_subagent'
  * @param {object} [o.budget] 预算（tokens/maxSteps/maxToolCalls/approve/fullAccess）
  * @param {number} [o.depth] 当前深度（父为 0）
  * @param {number} [o.maxDepth] 允许的最大深度
+ * @param {AbortSignal} [o.signal] 取消信号
  * @returns {Promise<{ok:boolean, id:string, file:string, answer:string, steps:number, toolCalls:number, tokens:number, stopReason:string, error?:string}>}
  */
-export async function runSubagent({ task, model, tools, dir, budget = {}, depth = 0, maxDepth = 1 }) {
+export async function runSubagent({ task, model, tools, dir, budget = {}, depth = 0, maxDepth = 1, signal } = {}) {
   if (depth > maxDepth) {
     return { ok: false, id: null, file: null, answer: '', steps: 0, toolCalls: 0, tokens: 0, stopReason: 'depth_limit', error: `子代理深度已达上限（${maxDepth}），不允许再开` }
+  }
+  if (signal?.aborted) {
+    return { ok: false, id: null, file: null, answer: '', steps: 0, toolCalls: 0, tokens: 0, stopReason: 'aborted', error: 'aborted' }
   }
 
   fs.mkdirSync(dir, { recursive: true })
@@ -59,7 +63,7 @@ export async function runSubagent({ task, model, tools, dir, budget = {}, depth 
 
   let r
   try {
-    r = await loop.runTurn(task)
+    r = await loop.runTurn(task, { signal })
   } catch (e) {
     store.close()
     return { ok: false, id, file, answer: '', steps: 0, toolCalls: 0, tokens: 0, stopReason: 'error', error: String(e.message || e) }
@@ -100,7 +104,7 @@ export function makeSubagentTool({ model, tools, workspace, budget = {}, maxDept
       },
       required: ['task'],
     },
-    run: async ({ task, maxSteps }) => {
+    run: async ({ task, maxSteps }, { signal } = {}) => {
       // 子代理工具表：剔除自己，防递归
       const childTools = Object.fromEntries(Object.entries(tools).filter(([k]) => k !== SUBAGENT_TOOL).map(([k, t]) => [k, readonlyView(t)]))
       const r = await runSubagent({
@@ -108,6 +112,7 @@ export function makeSubagentTool({ model, tools, workspace, budget = {}, maxDept
         dir: path.join(workspace, '.subagents'),
         budget: { ...budget, maxSteps: maxSteps ?? budget.maxSteps ?? 12 },
         depth: (budget.parentDepth ?? 0) + 1, maxDepth,
+        signal,
       })
       if (!r.id) throw new Error(r.error || 'subagent failed to start')
       return {

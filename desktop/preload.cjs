@@ -2,7 +2,7 @@
 
 const { contextBridge, ipcRenderer } = require('electron')
 
-contextBridge.exposeInMainWorld('elyseeDesktop', {
+const desktopApi = {
   isDesktop: true,
   platform: process.platform,
   minimize: () => ipcRenderer.invoke('win:minimize'),
@@ -19,6 +19,11 @@ contextBridge.exposeInMainWorld('elyseeDesktop', {
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   openPath: (p) => ipcRenderer.invoke('shell:openPath', p),
   getVersion: () => ipcRenderer.invoke('app:version'),
+  getPrefs: () => ipcRenderer.invoke('desktop:getPrefs'),
+  setPrefs: (patch) => ipcRenderer.invoke('desktop:setPrefs', patch),
   clipboardWriteText: (text) => ipcRenderer.invoke('clipboard:writeText', text),
   clipboardReadText: () => ipcRenderer.invoke('clipboard:readText'),
-})
+}
+
+contextBridge.exposeInMainWorld('elyseeDesktop', desktopApi)
+contextBridge.exposeInMainWorld('ELYSEE_DESKTOP', desktopApi)

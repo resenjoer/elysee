@@ -8,13 +8,10 @@
 //
 // 输出一律截断（默认 8000 字符），并显式告知被截断——否则模型会误判"这就是全部"。
 
-import { execFile } from 'node:child_process'
-import { checkInWorkspace, isInside } from './sandbox.mjs'
+import { checkInWorkspace, isInsideReal, exec, withUtf8Shell } from './sandbox.mjs'
 import { defaultShell } from './paths.mjs'
 import path from 'node:path'
 import fs from 'node:fs'
-
-const PS = defaultShell().bin
 
 const DANGEROUS = [
   /format\s+[a-z]:/i,
@@ -30,9 +27,10 @@ const DANGEROUS = [
  * @param {'workspace'|'full'} [o.mode]
  * @param {number} [o.timeoutMs]
  * @param {number} [o.maxOutput]
+ * @param {string[]} [o.protectedFiles]
  * @returns {object} 可直接注册进 loop 的工具
  */
-export function makeShellTool({ workspace, mode = 'workspace', timeoutMs = 30000, maxOutput = 8000 } = {}) {
+export function makeShellTool({ workspace, mode = 'workspace', timeoutMs = 30000, maxOutput = 8000, protectedFiles = [] } = {}) {
   const root = path.resolve(workspace)
   if (!fs.existsSync(root)) fs.mkdirSync(root, { recursive: true })
 
@@ -50,12 +48,19 @@ export function makeShellTool({ workspace, mode = 'workspace', timeoutMs = 30000
       },
       required: ['cmd'],
     },
-    run: async ({ cmd, cwd }) => {
-      const guard = mode === 'workspace' ? checkInWorkspace(cmd, root) : { ok: true }
-      if (!guard.ok) throw new Error('工作区限制：' + guard.reason)
+    run: async ({ cmd, cwd, signal: argSignal, protectedFiles: argProtected } = {}, ctx = {}) => {
+      const signal = ctx?.signal || argSignal
+      const pf = argProtected || ctx?.protectedFiles || protectedFiles
+      if (mode === 'workspace') {
+        const guard = checkInWorkspace(cmd, root, { protectedFiles: pf })
+        if (!guard.ok) throw new Error('工作区限制：' + guard.reason)
+      } else if (pf?.length) {
+        const guard = checkInWorkspace(cmd, root, { protectedFiles: pf })
+        if (!guard.ok && guard.reason.includes('.elys')) throw new Error('工作区限制：' + guard.reason)
+      }
 
       const workdir = cwd ? path.resolve(root, cwd) : root
-      if (mode === 'workspace' && !isInside(workdir, root)) {
+      if (mode === 'workspace' && !isInsideReal(workdir, root)) {
         throw new Error('工作区限制：cwd 越界 ' + workdir)
       }
 
@@ -64,31 +69,20 @@ export function makeShellTool({ workspace, mode = 'workspace', timeoutMs = 30000
       }
 
       const started = Date.now()
-      const out = await runPs(cmd, workdir, timeoutMs)
+      const sh = defaultShell()
+      const fullCmd = withUtf8Shell(sh.bin, cmd)
+      const out = await exec(sh.bin, sh.args(fullCmd), { cwd: workdir, timeoutMs, signal })
       const text = (out.stdout || '') + (out.stderr ? '\n[stderr]\n' + out.stderr : '')
-      const truncated = text.length > maxOutput
+      const truncated = out.truncated || text.length > maxOutput
       return {
         code: out.code,
         ms: Date.now() - started,
         truncated,
-        output: truncated ? text.slice(0, maxOutput) : text,
+        output: text.length > maxOutput ? text.slice(0, maxOutput) : text,
         ...(truncated ? { note: `输出被截断：共 ${text.length} 字符，只返回前 ${maxOutput}` } : {}),
       }
     },
   }
-}
-
-function runPs(cmd, cwd, timeoutMs) {
-  // 解释器与参数都来自 paths.defaultShell()：Windows=PowerShell，Linux/macOS=bash
-  const sh = defaultShell()
-  return new Promise((resolve, reject) => {
-    execFile(sh.bin, sh.args(cmd),
-      { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, windowsHide: true },
-      (err, stdout, stderr) => {
-        if (err && err.killed) return reject(new Error('命令超时（' + timeoutMs + 'ms）'))
-        resolve({ code: err?.code ?? 0, stdout, stderr })
-      })
-  })
 }
 
 // 路径检查与跨平台解释器统一来自 sandbox.mjs / paths.mjs（见文件头 import）

@@ -9,7 +9,7 @@ import { renderMarkdown, copyText } from '/md.js'
 import { streamPost } from '/sse.js'
 
 const $ = (id) => document.getElementById(id)
-const DESKTOP = window.elyseeDesktop || null
+const DESKTOP = window.elyseeDesktop || window.ELYSEE_DESKTOP || null
 
 if (DESKTOP?.isDesktop) {
   document.body.classList.add('is-desktop')
@@ -312,6 +312,7 @@ const PROVIDER_PRESETS = [
 
 const state = {
   meta: {
+    version: '',
     file: '',
     exists: true,
     workspace: '',
@@ -328,6 +329,8 @@ const state = {
     lifecycle: null,
     running: false,
   },
+  desktopVersion: '',
+  lastTurnMetrics: null,
   config: null,
   recentWorkspaces: [],
   summary: {},
@@ -348,6 +351,8 @@ const state = {
   sideChat: { open: false, branch: null, streaming: false, abortCtrl: null },
   activeApproval: null,
   reasoningCache: new Map(),
+  expandedThinking: new Set(),
+  expandedTools: new Set(),
   ledgerViewMode: 'raw',
   rawLedger: {
     q: '',
@@ -574,6 +579,7 @@ async function refreshAll({ keepScroll = false } = {}) {
   state.profile = st.profile || []
   state.recentWorkspaces = wsRes.recentWorkspaces || []
   state.meta = {
+    version: st.meta?.version || st.version || '',
     file: st.file || '',
     exists: st.exists !== false,
     workspace: st.workspace || wsRes.workspace || '',
@@ -620,7 +626,7 @@ async function refreshAll({ keepScroll = false } = {}) {
   renderProfilePanel()
   renderBranchesPanel()
   renderLifecycleStrip()
-  renderBottomBar()
+  renderStatusBar()
   updateStageMeta()
 
   refreshGitBadge()
@@ -695,9 +701,6 @@ function renderTopbar() {
     bsel.append(opt)
   }
 
-  const composerBranch = $('composer-branch')
-  if (composerBranch) composerBranch.textContent = state.meta.currentBranch || 'main'
-
   $('model-name').textContent = state.meta.model || '—'
   const dot = $('key-dot')
   const busy = state.streaming || state.sideChat.streaming
@@ -732,14 +735,7 @@ function renderHomeView() {
   if (sbBadge) {
     sbBadge.textContent = sb === 'none' ? '沙箱: 关' : `沙箱: ${sb}`
   }
-
-  // 对可能不存在的旧主页节点保持安全判空
-  setTextSafe('home-seq', `#${s.lastSeq ?? 0}`)
-  setTextSafe('home-turns', String(s.turns ?? 0))
-  setTextSafe('home-branches', String((state.branches.branches?.length ?? 0) + 1))
-  setTextSafe('home-rules', String(state.rules.length))
-  setTextSafe('home-profile', String(state.profile.length))
-  setTextSafe('home-pending', String(state.meta.pendingConsolidation ?? 0))
+  $('home-key-guide')?.classList.toggle('hidden', Boolean(state.meta.hasKey))
 }
 
 function renderLifecycleStrip() {
@@ -765,17 +761,62 @@ function renderRailSummary() {
   $('m-sem').textContent = String(s.semantic ?? 0)
 }
 
-function renderBottomBar() {
-  const s = state.summary || {}
-  const fileEl = $('file')
-  if (fileEl) {
-    fileEl.textContent = `账本: ${state.meta.currentLedger} · 沙箱: ${state.meta.sandboxBackend} · 工作区: ${state.meta.workspace}`
-    fileEl.title = `账本路径：${state.meta.file}\n工作区路径：${state.meta.workspace}`
+function formatTurnMetrics(m) {
+  if (!m) return { text: '', detail: '' }
+  const parts = []
+  if (typeof m.elapsedMs === 'number' && Number.isFinite(m.elapsedMs)) {
+    parts.push(`${(m.elapsedMs / 1000).toFixed(1)}s`)
   }
-  const statsEl = $('bottom-stats')
-  if (statsEl) {
-    statsEl.textContent =
-      `记录 ${s.records ?? 0} · 工件 ${s.artifacts ?? 0} · 实体 ${s.entities ?? 0} · 待巩固 ${state.meta.pendingConsolidation}`
+  const hasHit = typeof m.cacheHit === 'number' && Number.isFinite(m.cacheHit)
+  const hasMiss = typeof m.cacheMiss === 'number' && Number.isFinite(m.cacheMiss)
+  const hasPrompt = typeof m.promptTokens === 'number' && Number.isFinite(m.promptTokens)
+  if (hasHit && hasMiss && (m.cacheHit + m.cacheMiss) > 0) {
+    const pct = Math.round((m.cacheHit / (m.cacheHit + m.cacheMiss)) * 100)
+    parts.push(`命中 ${pct}%`)
+  } else if (hasHit && hasPrompt && m.promptTokens > 0) {
+    const pct = Math.round((m.cacheHit / m.promptTokens) * 100)
+    parts.push(`命中 ${pct}%`)
+  } else if (hasHit && m.cacheHit > 0) {
+    parts.push(`命中 ${m.cacheHit} tok`)
+  }
+  if (!parts.length && typeof m.tokens === 'number' && m.tokens > 0) {
+    parts.push(`${m.tokens} tok`)
+  }
+  const detailParts = []
+  if (typeof m.elapsedMs === 'number') detailParts.push(`耗时 ${m.elapsedMs} ms`)
+  if (hasPrompt) detailParts.push(`输入 ${m.promptTokens} tok`)
+  if (typeof m.completionTokens === 'number') detailParts.push(`输出 ${m.completionTokens} tok`)
+  if (hasHit) detailParts.push(`缓存命中 ${m.cacheHit}`)
+  if (hasMiss) detailParts.push(`未命中 ${m.cacheMiss}`)
+  return { text: parts.join(' · '), detail: detailParts.join(' · ') }
+}
+
+function renderStatusBar() {
+  const s = state.summary || {}
+  const rawVer = state.desktopVersion || state.meta.version || '1.0.0'
+  const verStr = 'Elysee v' + String(rawVer).replace(/^v/i, '')
+  setTextSafe('sb-version', verStr)
+
+  const sb = state.meta.sandboxBackend || 'workspace'
+  const sbText = sb === 'none' ? '沙箱: 关' : `沙箱: ${sb}`
+  const ledgerEl = $('sb-ledger')
+  if (ledgerEl) {
+    ledgerEl.textContent = `${state.meta.currentLedger || 'main.elys'} · ${sbText} · ${baseName(state.meta.workspace)}`
+    ledgerEl.title = [
+      `账本：${state.meta.file || '—'}`,
+      `工作区：${state.meta.workspace || '—'}`,
+      `记录 ${s.records ?? 0} · 工件 ${s.artifacts ?? 0} · 实体 ${s.entities ?? 0} · 待巩固 ${state.meta.pendingConsolidation ?? 0}`,
+    ].join('\n')
+  }
+
+  const metricsEl = $('sb-metrics')
+  const metricsSep = $('sb-metrics-sep')
+  if (metricsEl && metricsSep) {
+    const formatted = formatTurnMetrics(state.lastTurnMetrics)
+    metricsEl.textContent = formatted.text
+    metricsEl.title = formatted.detail || ''
+    metricsEl.classList.toggle('hidden', !formatted.text)
+    metricsSep.classList.toggle('hidden', !formatted.text)
   }
 }
 
@@ -907,11 +948,23 @@ async function openSettingsModal() {
       // API Key
       const fKey = el('div', 'modal-field')
       fKey.append(el('label', null, `API Key（当前：${cfg.hasKey ? `${cfg.keyMask} · 来源 ${cfg.keySource}` : '未配置'}）`))
+      const keyRow = el('div', 'input-with-btn')
       const inpKey = el('input')
       inpKey.type = 'password'
       inpKey.autocomplete = 'off'
       inpKey.placeholder = cfg.hasKey ? '留空保持当前密钥不变，输入新值即覆盖' : '粘贴 sk-... 密钥'
-      fKey.append(inpKey)
+      const toggleKeyBtn = el('button', 'ghost-btn', '显示')
+      toggleKeyBtn.type = 'button'
+      toggleKeyBtn.setAttribute('aria-pressed', 'false')
+      toggleKeyBtn.addEventListener('click', () => {
+        const show = inpKey.type === 'password'
+        inpKey.type = show ? 'text' : 'password'
+        toggleKeyBtn.textContent = show ? '隐藏' : '显示'
+        toggleKeyBtn.classList.toggle('active', show)
+        toggleKeyBtn.setAttribute('aria-pressed', String(show))
+      })
+      keyRow.append(inpKey, toggleKeyBtn)
+      fKey.append(keyRow)
       const clearRow = el('label', 'check-wrap')
       const chkClear = el('input')
       chkClear.type = 'checkbox'
@@ -990,8 +1043,57 @@ async function openSettingsModal() {
       rowBudget.append(fMaxSteps, fMaxTools)
       form.append(rowBudget)
 
+      const prefsApi = window.ELYSEE_DESKTOP?.getPrefs ? window.ELYSEE_DESKTOP : (DESKTOP?.getPrefs ? DESKTOP : null)
+      if (prefsApi) {
+        const fDesktop = el('div', 'modal-field')
+        fDesktop.append(el('label', null, '桌面端窗口行为'))
+        const trayRow = el('label', 'check-wrap')
+        const chkTray = el('input')
+        chkTray.type = 'checkbox'
+        chkTray.disabled = true
+        trayRow.append(chkTray, el('span', null, '关闭窗口时最小化到系统托盘'))
+        fDesktop.append(trayRow)
+        form.append(fDesktop)
+
+        prefsApi.getPrefs()
+          .then((prefs) => {
+            chkTray.checked = Boolean(prefs?.closeToTray)
+            chkTray.disabled = false
+          })
+          .catch(() => {
+            chkTray.disabled = false
+          })
+
+        chkTray.addEventListener('change', async () => {
+          const next = Boolean(chkTray.checked)
+          chkTray.disabled = true
+          try {
+            const updated = await prefsApi.setPrefs({ closeToTray: next })
+            chkTray.checked = Boolean(updated?.closeToTray ?? next)
+            toast(chkTray.checked ? '已开启：关闭窗口时最小化到系统托盘' : '已关闭：关闭窗口时直接退出', 'ok', 2200)
+          } catch (err) {
+            chkTray.checked = !next
+            toast('更新托盘偏好失败：' + err.message, 'err')
+          } finally {
+            chkTray.disabled = false
+          }
+        })
+      }
+
       const testNote = el('div', 'modal-hint', '')
       form.append(testNote)
+
+      const presetEntries = []
+      const syncPresetActive = () => {
+        const curUrl = inpUrl.value.trim().replace(/\/+$/, '')
+        const curModel = inpModel.value.trim()
+        for (const item of presetEntries) {
+          item.btn.classList.toggle('active', curUrl === item.preset.baseUrl && curModel === item.preset.model)
+        }
+        for (const chip of modelChips.querySelectorAll('.badge.clickable')) {
+          chip.classList.toggle('active', chip.textContent === curModel)
+        }
+      }
 
       for (const p of PROVIDER_PRESETS) {
         const btn = el('button', 'ghost-btn', p.name)
@@ -999,31 +1101,46 @@ async function openSettingsModal() {
         btn.addEventListener('click', () => {
           inpUrl.value = p.baseUrl
           inpModel.value = p.model
+          syncPresetActive()
         })
+        presetEntries.push({ preset: p, btn })
         presetRow.append(btn)
       }
+      inpUrl.addEventListener('input', syncPresetActive)
+      inpModel.addEventListener('input', syncPresetActive)
+      syncPresetActive()
 
       const foot = el('div', 'modal-foot')
       const testBtn = el('button', 'ghost-btn', '测试连接并拉取模型')
       testBtn.type = 'button'
       testBtn.addEventListener('click', async () => {
         testBtn.disabled = true
+        testNote.className = 'modal-hint'
         testNote.textContent = '正在请求 /models 测试连通性…'
         modelChips.textContent = ''
+        const t0 = performance.now()
         try {
           const payload = { baseUrl: inpUrl.value.trim(), model: inpModel.value.trim() }
           if (inpKey.value.trim()) payload.apiKey = inpKey.value.trim()
           const r = await apiPost('/api/config/test', payload)
+          const elapsed = Math.round(performance.now() - t0)
           const list = (r.models || []).slice(0, 14)
-          testNote.textContent = `连接成功，拉取到 ${r.models?.length ?? 0} 个可用模型（点击快速填入）：`
+          testNote.className = 'modal-hint ok'
+          testNote.textContent = `连接成功 (${elapsed} ms)，拉取到 ${r.models?.length ?? 0} 个可用模型 · 测试通过，点击保存后生效` + (list.length ? '（可在上方模型列表中点击快选）' : '')
           for (const m of list) {
             const chip = el('button', 'badge accent clickable', m)
             chip.type = 'button'
-            chip.addEventListener('click', () => { inpModel.value = m })
+            chip.addEventListener('click', () => {
+              inpModel.value = m
+              syncPresetActive()
+            })
             modelChips.append(chip)
           }
+          syncPresetActive()
         } catch (err) {
-          testNote.textContent = '测试失败：' + err.message
+          const elapsed = Math.round(performance.now() - t0)
+          testNote.className = 'modal-hint err'
+          testNote.textContent = `测试失败 (${elapsed} ms)：${err.message}`
         } finally {
           testBtn.disabled = false
         }
@@ -1109,6 +1226,7 @@ function buildTreeNodes(entries) {
     if (item.type === 'dir') {
       const wrap = el('div', 'tree-branch')
       const row = el('div', 'tree-row is-dir')
+      row.tabIndex = 0
       const icon = el('span', 'tree-icon', '▸')
       row.append(icon, el('span', 'tree-name', item.name))
       wrap.append(row)
@@ -1118,7 +1236,7 @@ function buildTreeNodes(entries) {
       if (loaded && item.children.length) childBox.append(buildTreeNodes(item.children))
       wrap.append(childBox)
 
-      row.addEventListener('click', async () => {
+      const toggleDir = async () => {
         const opening = childBox.classList.toggle('hidden') === false
         icon.textContent = opening ? '▾' : '▸'
         if (opening && !loaded) {
@@ -1136,14 +1254,22 @@ function buildTreeNodes(entries) {
             childBox.append(el('div', 'empty-note', err.message))
           }
         }
+      }
+      row.addEventListener('click', toggleDir)
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleDir() }
       })
       frag.append(wrap)
     } else {
       const row = el('div', 'tree-row')
+      row.tabIndex = 0
       row.append(el('span', 'tree-icon', '·'))
       row.append(el('span', 'tree-name', item.name))
       if (typeof item.bytes === 'number') row.append(el('span', 'tree-size', formatBytes(item.bytes)))
       row.addEventListener('click', () => openFilePreviewModal(item.rel))
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openFilePreviewModal(item.rel) }
+      })
       frag.append(row)
     }
   }
@@ -1234,6 +1360,7 @@ function renderDiffPanel() {
 
   for (const f of files) {
     const row = el('div', 'diff-file-row' + (state.git.activeFile === f.path ? ' active' : ''))
+    row.tabIndex = 0
     const stText = f.untracked ? '?' : (f.status || 'M').trim()
     const stCls = stText === '?' || stText.includes('A') ? 'ok' : stText.includes('D') ? 'err' : 'warn'
     row.append(el('span', `badge ${stCls}`, stText))
@@ -1241,6 +1368,9 @@ function renderDiffPanel() {
     if (f.added) row.append(el('span', 'diff-stat-add', `+${f.added}`))
     if (f.removed) row.append(el('span', 'diff-stat-del', `-${f.removed}`))
     row.addEventListener('click', () => loadFileDiff(f.path))
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); loadFileDiff(f.path) }
+    })
     list.append(row)
   }
 }
@@ -1281,6 +1411,7 @@ function renderTurnList() {
 
   for (const t of list) {
     const row = el('div', 'turn-item' + (t.id === state.activeTurnId ? ' active' : ''))
+    row.tabIndex = 0
     row.dataset.id = t.id
 
     const head = el('div', 'turn-item-head')
@@ -1303,6 +1434,9 @@ function renderTurnList() {
     row.append(meta)
 
     row.addEventListener('click', () => selectTurn(t.id, { scrollChat: true }))
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectTurn(t.id, { scrollChat: true }) }
+    })
     box.append(row)
   }
 }
@@ -1373,9 +1507,66 @@ function scrollChatToBottom(smooth = false) {
   if (scroller) scroller.pinAndScroll(smooth)
 }
 
+function editTurnPrompt(userText) {
+  const say = $('say')
+  if (!say) return
+  if (state.view !== 'chat') switchView('chat')
+  say.value = String(userText || '')
+  say.style.height = 'auto'
+  say.style.height = Math.min(say.scrollHeight, 180) + 'px'
+  say.focus()
+  const len = say.value.length
+  try { say.setSelectionRange(len, len) } catch { /* ignore */ }
+}
+
+async function retryTurnPrompt(userText) {
+  if (state.streaming || state.sideChat.streaming) {
+    toast('当前有生成任务进行中，请先停止', 'warn', 2400)
+    return
+  }
+  const say = $('say')
+  if (!say) return
+  say.value = String(userText || '')
+  say.style.height = 'auto'
+  say.style.height = Math.min(say.scrollHeight, 180) + 'px'
+  await sendTurn()
+}
+
+function flashCopiedButton(btn, origLabel = '复制') {
+  btn.textContent = '已复制'
+  const prevTimer = Number(btn.dataset.copyTimer || 0)
+  if (prevTimer) clearTimeout(prevTimer)
+  const tid = setTimeout(() => {
+    btn.textContent = origLabel
+    delete btn.dataset.copyTimer
+  }, 1400)
+  btn.dataset.copyTimer = String(tid)
+}
+
+function captureFeedFoldState() {
+  const feed = $('chat-feed')
+  if (!feed) return
+  for (const card of feed.querySelectorAll('.chat-turn[data-turn-seq]')) {
+    const seqKey = card.dataset.turnSeq
+    if (!seqKey) continue
+    const toolStrip = card.querySelector('.tool-strip')
+    if (toolStrip) {
+      if (toolStrip.open) state.expandedTools.add(seqKey)
+      else state.expandedTools.delete(seqKey)
+    }
+    const thinkStrip = card.querySelector('.thinking-strip')
+    if (thinkStrip) {
+      if (thinkStrip.open) state.expandedThinking.add(seqKey)
+      else state.expandedThinking.delete(seqKey)
+    }
+  }
+}
+
 function buildChatTurnNode(t) {
+  const seqKey = String(t.seq ?? t.id)
   const card = el('article', 'chat-turn highlighted')
   card.dataset.turnId = t.id
+  card.dataset.turnSeq = seqKey
 
   const bar = el('div', 'chat-turn-bar')
   bar.append(el('span', 'turn-meta-txt', `${t.id} · #${t.seq}`))
@@ -1396,23 +1587,57 @@ function buildChatTurnNode(t) {
   forkBtn.type = 'button'
   forkBtn.addEventListener('click', () => openForkModal(t.lastSeq || t.seq))
 
+  actions.append(auditBtn, forkBtn)
+
+  if (t.user) {
+    const retryBtn = el('button', 'text-btn', '重试')
+    retryBtn.type = 'button'
+    retryBtn.title = '重新发送本轮用户消息'
+    retryBtn.addEventListener('click', () => retryTurnPrompt(t.user))
+
+    const editBtn = el('button', 'text-btn', '编辑')
+    editBtn.type = 'button'
+    editBtn.title = '回填至输入框编辑后重发'
+    editBtn.addEventListener('click', () => editTurnPrompt(t.user))
+
+    actions.append(retryBtn, editBtn)
+  }
+
   const parsedAssistant = t.assistant ? splitThinking(t.assistant) : { thinking: '', answer: '' }
 
   const copyBtn = el('button', 'text-btn', '复制')
   copyBtn.type = 'button'
   copyBtn.addEventListener('click', async () => {
     const ok = await copyText(parsedAssistant.answer || t.assistant || t.user || '')
+    if (ok) flashCopiedButton(copyBtn, '复制')
     toast(ok ? '已复制到剪贴板' : '复制失败', ok ? 'ok' : 'err', 1800)
   })
-  actions.append(auditBtn, forkBtn, copyBtn)
+  actions.append(copyBtn)
   bar.append(actions)
   card.append(bar)
 
-  if (t.user) card.append(el('div', 'msg-user', t.user))
+  if (t.user) {
+    const userWrap = el('div', 'msg-user-wrap')
+    userWrap.append(el('div', 'msg-user', t.user))
+    const userCopyBtn = el('button', 'text-btn msg-user-copy', '复制')
+    userCopyBtn.type = 'button'
+    userCopyBtn.title = '复制用户消息'
+    userCopyBtn.addEventListener('click', async () => {
+      const ok = await copyText(t.user)
+      if (ok) flashCopiedButton(userCopyBtn, '复制')
+      toast(ok ? '已复制用户消息' : '复制失败', ok ? 'ok' : 'err', 1800)
+    })
+    userWrap.append(userCopyBtn)
+    card.append(userWrap)
+  }
 
   if (t.calls && t.calls.length) {
     const det = el('details', 'tool-strip')
-    det.open = false
+    det.open = state.expandedTools.has(seqKey)
+    det.addEventListener('toggle', () => {
+      if (det.open) state.expandedTools.add(seqKey)
+      else state.expandedTools.delete(seqKey)
+    })
     const sum = el('summary')
     const errN = t.calls.filter((c) => c.status === 'err').length
     const names = [...new Set(t.calls.map((c) => c.tool))].join(', ')
@@ -1432,6 +1657,11 @@ function buildChatTurnNode(t) {
     .join('\n\n')
   if (mergedThinking) {
     const { wrap } = createThinkingStrip(mergedThinking, cachedReason?.label || '已思考')
+    wrap.open = state.expandedThinking.has(seqKey)
+    wrap.addEventListener('toggle', () => {
+      if (wrap.open) state.expandedThinking.add(seqKey)
+      else state.expandedThinking.delete(seqKey)
+    })
     card.append(wrap)
   }
 
@@ -1453,6 +1683,7 @@ function buildChatTurnNode(t) {
 
 function renderChatFeed({ keepScroll = false } = {}) {
   const feed = $('chat-feed')
+  captureFeedFoldState()
   const scroller = getFeedScroller()
   const prevTop = feed.scrollTop
   const wasAtBottom = isNearBottom(feed, 64)
@@ -2426,6 +2657,8 @@ async function switchLedger(name) {
   try {
     await apiPost('/api/ledgers/switch', { name })
     state.activeTurnId = null
+    state.expandedThinking.clear()
+    state.expandedTools.clear()
     state.rawLedger.q = ''
     state.rawLedger.startLine = null
     state.rawLedger.tail = true
@@ -2448,6 +2681,8 @@ async function switchBranch(name) {
   try {
     await apiPost('/api/branches/switch', { name })
     state.activeTurnId = null
+    state.expandedThinking.clear()
+    state.expandedTools.clear()
     toast(`已切换至分支 ${name}`)
     await refreshAll()
     setStatus(readyStatusText())
@@ -2480,6 +2715,11 @@ async function sendSideChat() {
   const inp = $('sidechat-input')
   const text = inp.value.trim()
   if (!text || state.sideChat.streaming || state.streaming) return
+  if (!state.meta.hasKey) {
+    toast('请先配置模型 API Key 后再进行支线问答', 'warn', 3500)
+    openSettingsModal()
+    return
+  }
 
   const status = $('sidechat-status')
   const feed = $('sidechat-feed')
@@ -2517,11 +2757,16 @@ async function sendSideChat() {
   state.sideChat.abortCtrl = ctrl
   let reasoningBuf = ''
   let answerBuf = ''
-  let pending = false
+  let flushTimer = null
+  let lastFlushAt = 0
   let errText = null
 
   const flush = () => {
-    pending = false
+    if (flushTimer) {
+      clearTimeout(flushTimer)
+      flushTimer = null
+    }
+    lastFlushAt = Date.now()
     const pin = isNearBottom(feed, 64)
     const parsed = splitThinking(answerBuf)
     const thinkingText = [reasoningBuf.trim(), parsed.thinking].filter(Boolean).join('\n\n')
@@ -2533,6 +2778,12 @@ async function sendSideChat() {
     if (pin) feed.scrollTop = feed.scrollHeight
   }
 
+  const scheduleFlush = () => {
+    if (flushTimer) return
+    const wait = Math.max(0, 55 - (Date.now() - lastFlushAt))
+    flushTimer = setTimeout(flush, wait)
+  }
+
   try {
     await streamPost('/api/turn/stream', { text, branch: state.sideChat.branch }, {
       signal: ctrl.signal,
@@ -2541,11 +2792,11 @@ async function sendSideChat() {
           const chunk = String(data?.text ?? data?.reasoning ?? '')
           if (chunk) {
             reasoningBuf += chunk
-            if (!pending) { pending = true; requestAnimationFrame(flush) }
+            scheduleFlush()
           }
         } else if (ev === 'delta') {
           answerBuf += String(data?.text || '')
-          if (!pending) { pending = true; requestAnimationFrame(flush) }
+          scheduleFlush()
         } else if (ev === 'approval_request') {
           showApprovalDialog(data)
         } else if (ev === 'done') {
@@ -2558,15 +2809,18 @@ async function sendSideChat() {
         }
       },
     })
+    if (flushTimer) flush()
     thinkCtrl.finish()
     ansBox.classList.remove('streaming')
     if (errText) { status.textContent = '失败：' + errText; toast(errText, 'err') }
     else await refreshAll({ keepScroll: true })
   } catch (e) {
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
     thinkCtrl.finish()
     ansBox.classList.remove('streaming')
     status.textContent = e.name === 'AbortError' ? '已停止' : '失败：' + e.message
   } finally {
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
     thinkCtrl.finish()
     hideApprovalDialog()
     state.sideChat.abortCtrl = null
@@ -2585,14 +2839,25 @@ function setStreamingUI(active) {
   $('btn-abort').classList.toggle('hidden', !active)
   $('ledger-select').disabled = active
   $('branch-select').disabled = active
+  $('btn-new-ledger').disabled = active
+  $('btn-workspace').disabled = active
   renderTopbar()
 }
 
 async function sendTurn() {
   const say = $('say')
-  const text = say.value.trim()
+  const rawDraft = say.value
+  const text = rawDraft.trim()
   if (!text || state.streaming || state.sideChat.streaming) return
 
+  if (!state.meta.hasKey) {
+    toast('请先配置模型 API Key 后再发送消息', 'warn', 3500)
+    setStatus('未配置 API Key，请先完成设置', true)
+    openSettingsModal()
+    return
+  }
+
+  const draft = text
   if (state.view !== 'chat') switchView('chat')
 
   const feed = $('chat-feed')
@@ -2605,7 +2870,7 @@ async function sendTurn() {
     bar.append(el('span', 'badge warn', state.meta.currentBranch))
     liveCard.append(bar)
   }
-  liveCard.append(el('div', 'msg-user', text))
+  liveCard.append(el('div', 'msg-user', draft))
 
   const stepPill = el('div', 'live-step', '正在连接模型…')
   liveCard.append(stepPill)
@@ -2627,8 +2892,23 @@ async function sendTurn() {
   feed.append(liveCard)
   scroller.pinAndScroll(true)
 
-  say.value = ''
-  say.style.height = 'auto'
+  let inputCommitted = false
+  const commitInputClear = () => {
+    if (inputCommitted) return
+    inputCommitted = true
+    if (say.value === rawDraft || say.value.trim() === draft) {
+      say.value = ''
+      say.style.height = 'auto'
+    }
+  }
+  const restoreDraftIfNeeded = () => {
+    if (!say.value.trim()) {
+      say.value = rawDraft
+      say.style.height = 'auto'
+      say.style.height = Math.min(say.scrollHeight, 180) + 'px'
+    }
+  }
+
   setStreamingUI(true)
   setStatus('流式连接中…')
 
@@ -2637,13 +2917,18 @@ async function sendTurn() {
 
   let reasoningBuf = ''
   let answerBuf = ''
-  let renderPending = false
+  let renderTimer = null
+  let lastRenderAt = 0
   let donePayload = null
   let streamErr = null
   const liveCalls = new Map()
 
   const flushAnswer = () => {
-    renderPending = false
+    if (renderTimer) {
+      clearTimeout(renderTimer)
+      renderTimer = null
+    }
+    lastRenderAt = Date.now()
     const parsed = splitThinking(answerBuf)
     const thinkingText = [reasoningBuf.trim(), parsed.thinking].filter(Boolean).join('\n\n')
     const hasAnswer = Boolean(parsed.answer.trim())
@@ -2655,32 +2940,36 @@ async function sendTurn() {
   }
 
   const scheduleRender = () => {
-    if (renderPending) return
-    renderPending = true
-    requestAnimationFrame(flushAnswer)
+    if (renderTimer) return
+    const wait = Math.max(0, 55 - (Date.now() - lastRenderAt))
+    renderTimer = setTimeout(flushAnswer, wait)
   }
 
   try {
-    await streamPost('/api/turn/stream', { text, branch: state.meta.currentBranch }, {
+    await streamPost('/api/turn/stream', { text: draft, branch: state.meta.currentBranch }, {
       signal: ctrl.signal,
       onEvent: (evName, data) => {
         if (evName === 'step') {
           stepPill.textContent = `第 ${data.step} 步 · 推理中…`
           setStatus(`第 ${data.step} 步…`)
         } else if (evName === 'reasoning') {
+          commitInputClear()
           const chunk = String(data?.text ?? data?.reasoning ?? '')
           if (chunk) {
             reasoningBuf += chunk
             scheduleRender()
           }
         } else if (evName === 'delta') {
+          commitInputClear()
           answerBuf += String(data?.text || '')
           scheduleRender()
         } else if (evName === 'approval_request') {
+          commitInputClear()
           stepPill.textContent = `等待人工审批：${data.tool}…`
           setStatus(`等待审批 ${data.tool}…`)
           showApprovalDialog(data)
         } else if (evName === 'tool_call') {
+          commitInputClear()
           toolWrap.classList.remove('hidden')
           const rec = { id: data.id, tool: data.name || 'tool', args: data.arguments || {}, status: 'pending', result: '' }
           const card = buildCallCard(rec)
@@ -2701,8 +2990,10 @@ async function sendTurn() {
             entry.card = updated
           }
         } else if (evName === 'turn_end') {
+          commitInputClear()
           stepPill.textContent = `结束 · ${data.stopReason || 'completed'} (${data.steps ?? 0} 步)`
         } else if (evName === 'done') {
+          commitInputClear()
           donePayload = data
           if (data?.answer && !answerBuf) answerBuf = data.answer
           flushAnswer()
@@ -2713,6 +3004,7 @@ async function sendTurn() {
       },
     })
 
+    if (renderTimer) flushAnswer()
     thinkCtrl.finish()
     ansBox.classList.remove('streaming')
     if (streamErr) {
@@ -2720,10 +3012,22 @@ async function sendTurn() {
       stepPill.textContent = '执行失败：' + streamErr
       setStatus('失败：' + streamErr, true)
       toast(streamErr, 'err', 4500)
+      if (!answerBuf && !reasoningBuf && !liveCalls.size && !donePayload) {
+        restoreDraftIfNeeded()
+      }
     } else if (donePayload) {
+      commitInputClear()
       const snap = thinkCtrl.getSnapshot()
       if (donePayload.turnId && snap?.text) {
         state.reasoningCache.set(donePayload.turnId, snap)
+      }
+      state.lastTurnMetrics = {
+        elapsedMs: typeof donePayload.elapsedMs === 'number' ? donePayload.elapsedMs : null,
+        cacheHit: typeof donePayload.cacheHit === 'number' ? donePayload.cacheHit : null,
+        cacheMiss: typeof donePayload.cacheMiss === 'number' ? donePayload.cacheMiss : null,
+        promptTokens: typeof donePayload.promptTokens === 'number' ? donePayload.promptTokens : null,
+        completionTokens: typeof donePayload.completionTokens === 'number' ? donePayload.completionTokens : null,
+        tokens: typeof donePayload.tokens === 'number' ? donePayload.tokens : null,
       }
       const tokPart = donePayload.tokens ? ` · ${donePayload.tokens} tok` : ''
       setStatus(`${donePayload.steps} 步 · ${donePayload.stop}${tokPart}`)
@@ -2731,6 +3035,7 @@ async function sendTurn() {
       await refreshAll({ keepScroll: !keepPinned })
       if (donePayload.turnId) state.activeTurnId = donePayload.turnId
       renderTurnList()
+      renderStatusBar()
       if (keepPinned) scroller.pinAndScroll(false)
     } else {
       const keepPinned = scroller.isPinned()
@@ -2739,9 +3044,11 @@ async function sendTurn() {
       if (keepPinned) scroller.pinAndScroll(false)
     }
   } catch (e) {
+    if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
     thinkCtrl.finish()
     ansBox.classList.remove('streaming')
     if (e.name === 'AbortError') {
+      commitInputClear()
       setStatus('已手动停止')
       toast('已停止当前回合', 'warn', 2400)
       await refreshAll({ keepScroll: true })
@@ -2750,8 +3057,12 @@ async function sendTurn() {
       stepPill.textContent = '请求失败：' + e.message
       setStatus('失败：' + e.message, true)
       toast('发送失败：' + e.message, 'err', 4500)
+      if (!answerBuf && !reasoningBuf && !liveCalls.size && !donePayload) {
+        restoreDraftIfNeeded()
+      }
     }
   } finally {
+    if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
     thinkCtrl.finish()
     hideApprovalDialog()
     state.abortCtrl = null
@@ -2765,6 +3076,220 @@ async function abortActiveRun() {
   try { await apiPost('/api/turn/abort', {}) } catch { /* 忽略 */ }
   state.abortCtrl?.abort()
   state.sideChat.abortCtrl?.abort()
+}
+
+/* ==================== 系统诊断与快捷键速查弹窗 ==================== */
+
+function makeDiagCard(label, valueText, badge = null) {
+  const card = el('div', 'diag-card')
+  const head = el('div', 'diag-label')
+  head.append(el('span', null, label))
+  if (badge) head.append(badge)
+  card.append(head, el('div', 'diag-val', valueText))
+  return card
+}
+
+async function openDiagnosticsModal() {
+  openModal({
+    title: '系统诊断与账本体检',
+    sub: '正在并发拉取运行环境与账本完整性状态…',
+    wide: true,
+    buildBody: (body) => body.append(el('div', 'empty-note', '正在执行诊断与体检…')),
+  })
+
+  const [diagRes, valRes] = await Promise.allSettled([
+    apiGet('/api/diagnostics'),
+    apiGet('/api/ledger/validate'),
+  ])
+
+  const diag = diagRes.status === 'fulfilled' ? (diagRes.value || {}) : null
+  const val = valRes.status === 'fulfilled' ? (valRes.value || {}) : null
+
+  const rawVer = diag?.version || state.desktopVersion || state.meta.version || '1.0.0'
+  const verStr = 'v' + String(rawVer).replace(/^v/i, '')
+  const nodeStr = diag?.node || diag?.nodeVersion || diag?.runtime?.node || '未提供'
+  const platStr = [diag?.platform, diag?.arch].filter(Boolean).join(' / ')
+  const nodeFull = platStr ? `${nodeStr} (${platStr})` : nodeStr
+
+  const ledgerPath = diag?.ledger?.file || diag?.ledger?.path || diag?.file || val?.file || state.meta.file || '—'
+  const ledgerBytes = diag?.ledger?.bytes ?? diag?.ledger?.size ?? val?.stats?.bytes ?? diag?.bytes ?? null
+  const ledgerRecords = diag?.ledger?.records ?? val?.stats?.records ?? val?.stats?.count ?? val?.records ?? diag?.summary?.records ?? state.summary?.records ?? 0
+  const ledgerLines = val?.stats?.lines ?? val?.lines ?? val?.totalLines ?? diag?.ledger?.lines ?? null
+  const sandboxMode = diag?.sandbox?.mode || diag?.sandboxBackend || (typeof diag?.sandbox === 'string' ? diag.sandbox : '') || state.meta.sandboxBackend || 'workspace'
+  const workspacePath = diag?.workspace || state.meta.workspace || '—'
+
+  const recheckBtn = el('button', 'ghost-btn', '重新体检')
+  recheckBtn.type = 'button'
+  recheckBtn.addEventListener('click', openDiagnosticsModal)
+
+  openModal({
+    title: '系统诊断与账本体检',
+    sub: `${verStr} · ${state.meta.currentLedger || 'main.elys'}`,
+    wide: true,
+    actions: [recheckBtn],
+    buildBody: (body) => {
+      const grid = el('div', 'diag-grid')
+
+      grid.append(makeDiagCard('软件版本', `Elysee ${verStr}`, el('span', 'badge accent', DESKTOP?.isDesktop ? 'Desktop' : 'Web')))
+      grid.append(makeDiagCard('Node 运行环境', nodeFull))
+
+      const ledgerMetaParts = [
+        ledgerBytes != null ? formatBytes(ledgerBytes) : null,
+        `${ledgerRecords} 条记录`,
+        ledgerLines != null ? `${ledgerLines} 行` : null,
+      ].filter(Boolean)
+      grid.append(makeDiagCard('当前账本路径', ledgerPath, ledgerMetaParts.length ? el('span', 'badge', ledgerMetaParts.join(' · ')) : null))
+
+      let valBadge
+      let valText
+      let issueLines = []
+      if (valRes.status === 'rejected') {
+        valBadge = el('span', 'badge warn', '接口未就绪')
+        valText = valRes.reason?.message || '无法请求 /api/ledger/validate'
+      } else {
+        const errors = Array.isArray(val?.errors) ? val.errors : (Array.isArray(val?.issues) ? val.issues : [])
+        const warnings = Array.isArray(val?.warnings) ? val.warnings : []
+        const isValid = val && val.ok !== false && val.valid !== false && errors.length === 0
+        valBadge = el('span', `badge ${isValid ? 'ok' : 'err'}`, isValid ? '体检通过' : '发现异常')
+        const lastSeq = val?.stats?.lastSeq ?? val?.lastSeq
+        if (isValid) {
+          valText = [
+            lastSeq != null ? `最新 seq #${lastSeq}` : null,
+            val?.orphans != null ? `孤儿调用 ${val.orphans}` : null,
+            warnings.length ? `${warnings.length} 条提示` : '全部行校验正常，结构完整',
+          ].filter(Boolean).join(' · ')
+        } else {
+          valText = val?.error || val?.message || `检测到 ${errors.length || 1} 处完整性问题`
+          issueLines = errors.map((it) => (typeof it === 'string' ? it : JSON.stringify(it)))
+        }
+      }
+      grid.append(makeDiagCard('账本完整性体检', valText, valBadge))
+
+      const sbBadgeCls = sandboxMode === 'none' ? 'warn' : (sandboxMode === 'workspace' ? 'cyan' : 'accent')
+      grid.append(makeDiagCard('沙箱隔离模式', SANDBOX_LABEL[sandboxMode] || sandboxMode, el('span', `badge ${sbBadgeCls}`, sandboxMode)))
+      grid.append(makeDiagCard('当前工作区', workspacePath))
+
+      body.append(grid)
+
+      if (diagRes.status === 'rejected') {
+        body.append(el('div', 'diag-issues', `诊断接口不可用（已降级本地状态）：${diagRes.reason?.message || '请求失败'}`))
+      }
+      if (issueLines.length) {
+        body.append(el('div', 'diag-issues', issueLines.slice(0, 20).join('\n')))
+      }
+
+      const backupBox = el('div', 'diag-backup-msg hidden')
+      body.append(backupBox)
+
+      const foot = el('div', 'modal-foot')
+      const openDirApi = DESKTOP?.openPath ? DESKTOP : (window.ELYSEE_DESKTOP?.openPath ? window.ELYSEE_DESKTOP : null)
+      if (openDirApi && (diag?.ledgerDir || (ledgerPath && ledgerPath !== '—'))) {
+        const ledgerDir = diag?.ledgerDir || String(ledgerPath).replace(/[\\/][^\\/]+$/, '')
+        if (ledgerDir) {
+          const openDirBtn = el('button', 'ghost-btn', '打开账本目录')
+          openDirBtn.type = 'button'
+          openDirBtn.addEventListener('click', async () => {
+            try {
+              const err = await openDirApi.openPath(ledgerDir)
+              if (err) toast('打开目录失败：' + err, 'err')
+            } catch (e) {
+              toast('打开目录失败：' + e.message, 'err')
+            }
+          })
+          foot.append(openDirBtn)
+        }
+      }
+
+      const backupBtn = el('button', 'primary-btn sm', '立即备份账本')
+      backupBtn.type = 'button'
+      backupBtn.addEventListener('click', async () => {
+        backupBtn.disabled = true
+        backupBtn.textContent = '备份中…'
+        try {
+          const r = await apiPost('/api/ledger/backup', {})
+          const name = r?.file || r?.name || r?.backupName || baseName(r?.path || '') || '已生成备份'
+          backupBox.textContent = `备份成功：${name}${r?.bytes != null ? ` (${formatBytes(r.bytes)})` : ''}`
+          backupBox.classList.remove('hidden')
+          toast(`已备份账本：${name}`, 'ok', 3600)
+        } catch (err) {
+          toast('备份失败：' + err.message, 'err', 4000)
+        } finally {
+          backupBtn.disabled = false
+          backupBtn.textContent = '立即备份账本'
+        }
+      })
+
+      const closeBtn = el('button', 'ghost-btn', '关闭')
+      closeBtn.type = 'button'
+      closeBtn.addEventListener('click', closeModal)
+      foot.append(backupBtn, closeBtn)
+      body.append(foot)
+    },
+  })
+}
+
+function openShortcutsModal() {
+  const groups = [
+    {
+      title: '全局导航与面板',
+      items: [
+        ['Ctrl + B', '切换左侧回合时间线栏'],
+        ['Ctrl + Shift + B', '切换右侧工作台检视抽屉'],
+        ['Ctrl + K', '聚焦顶部记忆召回搜索框'],
+        ['Ctrl + O', '选择 / 切换项目工作区'],
+        ['Ctrl + ,', '打开模型、沙箱与桌面设置'],
+        ['Ctrl + / 或 ?', '打开快捷键速查弹窗'],
+      ],
+    },
+    {
+      title: '对话与分支',
+      items: [
+        ['Enter', '发送消息（输入框内）'],
+        ['Shift + Enter', '输入换行'],
+        ['Ctrl + ;', '开关侧边支线问答浮窗'],
+        ['Ctrl + N', '从当前位置新建对话分支'],
+      ],
+    },
+    {
+      title: '中断与弹窗控制',
+      items: [
+        ['Esc', '优先中止正在进行的流式生成，或关闭当前浮窗 / 弹窗'],
+      ],
+    },
+  ]
+
+  openModal({
+    title: '快捷键速查',
+    sub: 'Windows / Linux 使用 Ctrl，macOS 可用 Cmd',
+    buildBody: (body) => {
+      const wrap = el('div', 'shortcut-groups')
+      for (const g of groups) {
+        const sec = el('div')
+        sec.append(el('div', 'shortcut-group-title', g.title))
+        const list = el('div', 'shortcut-list')
+        for (const [key, desc] of g.items) {
+          const row = el('div', 'shortcut-row')
+          row.append(el('span', null, desc), el('kbd', 'kbd', key))
+          list.append(row)
+        }
+        sec.append(list)
+        wrap.append(sec)
+      }
+      body.append(wrap)
+      const foot = el('div', 'modal-foot')
+      const ok = el('button', 'ghost-btn', '关闭')
+      ok.type = 'button'
+      ok.addEventListener('click', closeModal)
+      foot.append(ok)
+      body.append(foot)
+    },
+  })
+}
+
+function isEditableTarget(target) {
+  if (!target) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target.isContentEditable)
 }
 
 /* ==================== 事件绑定 ==================== */
@@ -2797,13 +3322,11 @@ function bindEvents() {
     })
   })
 
-  // 主页低噪状态微条快捷按钮（安全判空）
-  $('home-btn-chat')?.addEventListener('click', () => switchView('chat'))
+  // 主页低噪状态微条与引导按钮
   $('home-btn-ledger')?.addEventListener('click', () => { toggleDrawer(true); switchDrawerTab('ledger') })
   $('home-btn-workspace')?.addEventListener('click', pickWorkspace)
   $('home-btn-sandbox')?.addEventListener('click', openSettingsModal)
-  $('home-btn-conso')?.addEventListener('click', runConsolidation)
-  $('home-btn-recover')?.addEventListener('click', runOrphanRecovery)
+  $('btn-home-setup')?.addEventListener('click', openSettingsModal)
   for (const chip of document.querySelectorAll('#home-prompts .prompt-chip')) {
     chip.addEventListener('click', () => {
       const say = $('say')
@@ -2811,6 +3334,10 @@ function bindEvents() {
       say.focus()
     })
   }
+
+  // 状态底栏操作
+  $('btn-diagnostics')?.addEventListener('click', openDiagnosticsModal)
+  $('btn-shortcuts')?.addEventListener('click', openShortcutsModal)
 
   $('model-pill').addEventListener('click', openSettingsModal)
   $('ledger-select').addEventListener('change', (e) => switchLedger(e.target.value))
@@ -2991,16 +3518,35 @@ function bindEvents() {
   // 全局快捷键
   window.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey
-    if (mod && e.key.toLowerCase() === 'k') {
+    const k = String(e.key || '').toLowerCase()
+    if (mod && k === 'k') {
       e.preventDefault(); $('q').focus(); $('q').select()
     } else if (mod && e.key === ';') {
       e.preventDefault(); toggleSideChat()
-    } else if (mod && e.key.toLowerCase() === 'o') {
+    } else if (mod && !e.shiftKey && k === 'o') {
       e.preventDefault(); pickWorkspace()
+    } else if (mod && !e.shiftKey && e.key === ',') {
+      e.preventDefault(); openSettingsModal()
+    } else if (mod && k === 'b') {
+      e.preventDefault()
+      if (e.shiftKey) toggleDrawer()
+      else toggleRail()
+    } else if (mod && !e.shiftKey && k === 'n') {
+      e.preventDefault(); openForkModal(null)
+    } else if ((mod && e.key === '/') || (!mod && !e.altKey && e.key === '?' && !isEditableTarget(e.target))) {
+      e.preventDefault(); openShortcutsModal()
     } else if (e.key === 'Escape') {
-      if (!$('approval-backdrop').classList.contains('hidden')) resolveApproval(false)
-      else if (!$('modal-backdrop').classList.contains('hidden')) closeModal()
-      else if (state.sideChat.open) toggleSideChat(false)
+      if (!$('approval-backdrop').classList.contains('hidden')) {
+        e.preventDefault(); resolveApproval(false)
+      } else if (!$('modal-backdrop').classList.contains('hidden')) {
+        e.preventDefault(); closeModal()
+      } else if (state.sideChat.streaming) {
+        e.preventDefault(); abortActiveRun()
+      } else if (state.streaming) {
+        e.preventDefault(); abortActiveRun()
+      } else if (state.sideChat.open) {
+        e.preventDefault(); toggleSideChat(false)
+      }
     }
   })
 }
@@ -3011,6 +3557,16 @@ applyPanelStates()
 bindEvents()
 
 ;(async () => {
+  if (DESKTOP?.getVersion) {
+    DESKTOP.getVersion()
+      .then((v) => {
+        if (v) {
+          state.desktopVersion = String(v)
+          renderStatusBar()
+        }
+      })
+      .catch(() => {})
+  }
   try {
     await refreshAll()
     setStatus(readyStatusText())

@@ -150,6 +150,7 @@ export class Loop {
   async runTurn(userText, { signal, onEvent, branch } = {}) {
     const prevBranch = this.#branch
     if (branch) this.#branch = branch
+    const startedAt = Date.now()
     const emit = (e) => { if (onEvent) { try { onEvent(e) } catch { /* 回调异常不影响回合 */ } } }
 
     try {
@@ -197,6 +198,8 @@ export class Loop {
           break
         }
 
+        if (signal?.aborted) { stopReason = 'aborted'; break }
+
         // 用量累加（含提示词缓存命中）
         if (out?.usage) {
           const u = out.usage
@@ -236,21 +239,41 @@ export class Loop {
           if (Number.isFinite(this.#budget.maxToolCalls) && this.#budget.maxToolCalls > 0 && toolCalls >= this.#budget.maxToolCalls) break
         }
 
-        if (batch.length) {
+        if (batch.length && !signal?.aborted) {
           const segStart = this.#store.lastSeq + 1
           const outcomes = await this.#tooling.runBatch(batch, signal)
           for (const o of outcomes) written.push(o)
           const fresh = this.#store.readAll().filter((r) => r.seq >= segStart && r.cls === 'ret')
           for (const ret of fresh) {
             const callName = batch.find((b) => b.id === ret.of)?.name
+            let truncated = false
+            let bytes = ret.bytes
+            let returned
+            if (typeof ret.val === 'string' && ret.val.startsWith('{')) {
+              try {
+                const parsed = JSON.parse(ret.val)
+                if (parsed && typeof parsed === 'object') {
+                  if (parsed.truncated === true) truncated = true
+                  if (bytes === undefined) bytes = parsed.totalBytes ?? parsed.total ?? parsed.bytes
+                  if (bytes === undefined && typeof parsed.note === 'string') {
+                    const m = parsed.note.match(/共\s*(\d+)\s*字符/)
+                    if (m) bytes = Number(m[1])
+                  }
+                  if (typeof parsed.content === 'string') returned = parsed.content.length
+                  else if (typeof parsed.output === 'string') returned = parsed.output.length
+                }
+              } catch { /* 非 JSON 结果忽略 */ }
+            }
             const info = classifyResult({
               tool: callName, status: ret.status, error: ret.val, code: ret.code,
-              result: ret.val, artifactRef: ret.ref,
+              result: truncated ? (returned ?? String(ret.val || '').length) : ret.val,
+              artifactRef: ret.ref, truncated, bytes,
             })
             const ann = this.#ann.event(turnId, info)
             if (ann) written.push(ann)
             emit({ type: 'tool_ret', id: ret.of, name: callName, status: ret.status, code: ret.code })
           }
+          if (signal?.aborted) stopReason = 'aborted'
           if (stopReason === 'completed') {
             const verdict = detector.observeStep({
               calls: batch,
@@ -279,8 +302,15 @@ export class Loop {
 
       this.#store.sync()
       if (this.#lifecycle) await this.#lifecycle.onTurnEnd({ store: this.#store, adapter: this.#model, turnId, stopReason })
-      emit({ type: 'turn_end', turnId, stopReason, steps, toolCalls })
-      return { turnId, steps, toolCalls, stopReason, records: written }
+      const stats = {
+        elapsedMs: Date.now() - startedAt,
+        promptTokens: this.#usage.prompt,
+        completionTokens: this.#usage.completion,
+        cacheHit: this.#usage.cacheHit,
+        cacheMiss: this.#usage.cacheMiss,
+      }
+      emit({ type: 'turn_end', turnId, stopReason, steps, toolCalls, ...stats })
+      return { turnId, steps, toolCalls, stopReason, records: written, ...stats }
     } finally {
       this.#branch = prevBranch
     }

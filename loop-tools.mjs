@@ -9,51 +9,161 @@ import { stableStringify } from './adapt.mjs'
 import { resolvePtr, parsePtr, shapeOf, sampleOf } from './pointer.mjs'
 import { relativize, resolveStored } from './paths.mjs'
 
+const RAW_ELYS_LINE_RE = /^\d+\s+cls=[a-z]+(?:\/\d+)?\s+.*\bend\s*$/
+
+function cleanLedgerField(value, maxLen = 1200) {
+  if (value === undefined || value === null || typeof value === 'number' || typeof value === 'boolean') return value
+  if (typeof value === 'string') {
+    const lines = value.split(/\r?\n/)
+    const kept = lines.filter((ln) => !RAW_ELYS_LINE_RE.test(ln.trim()))
+    const cleaned = kept.length === lines.length
+      ? value
+      : (kept.length ? kept.join('\n') : '[已过滤原始账本转义行]')
+    return cleaned.length > maxLen ? cleaned.slice(0, maxLen - 1) + '…' : cleaned
+  }
+  const s = stableStringify(value)
+  if (s.length <= maxLen) return value
+  return s.slice(0, maxLen - 1) + '…'
+}
+
+function sanitizeLedgerRecord(rec, maxFieldChars = 1200) {
+  const out = {}
+  for (const [k, v] of Object.entries(rec)) {
+    if (k === 'types' || k === 'v' || v === undefined) continue
+    out[k] = cleanLedgerField(v, maxFieldChars)
+  }
+  return out
+}
+
 /**
- * 给工具表装上内置的 read_artifact（大结果外置后必须能把正文读回来）。
+ * 给工具表装上内置的 read_artifact 与 read_ledger（大结果外置与账本结构化回查）。
  * @param {{store:object, tools:object}} o
  */
 export function installArtifactReader({ store, tools }) {
-  if (tools.read_artifact) return tools
-  tools.read_artifact = {
-    effects: 'readonly',
-    description: '按指针精确读取。ptr 形式：a27#/0/name（工件内）、27#args/url（记录字段内）、a27（整份）',
-    parameters: {
-      type: 'object',
-      properties: {
-        ptr: { type: 'string', description: '指针，例如 a27#/23/name 或 27#args/url' },
-        offset: { type: 'number', description: '非 JSON 工件时的字符偏移' },
-        limit: { type: 'number', description: '非 JSON 工件时的读取长度，默认 4000' },
+  if (!tools.read_artifact) {
+    tools.read_artifact = {
+      effects: 'readonly',
+      description: '按指针精确读取。ptr 形式：a27#/0/name（工件内）、27#args/url（记录字段内）、a27（整份）',
+      parameters: {
+        type: 'object',
+        properties: {
+          ptr: { type: 'string', description: '指针，例如 a27#/23/name 或 27#args/url' },
+          offset: { type: 'number', description: '非 JSON 工件时的字符偏移' },
+          limit: { type: 'number', description: '非 JSON 工件时的读取长度，默认 4000' },
+        },
+        required: ['ptr'],
       },
-      required: ['ptr'],
-    },
-    run: ({ ptr, offset = 0, limit = 4000 }) => {
-      const records = store.readAll()
-      const artifact = (id) => {
-        const rec = records.find((r) => r.cls === 'art' && r.id === id)
-        if (!rec) return null
-        return { path: resolveStored(path.dirname(store.file), rec.path), mime: rec.mime }
-      }
-      try {
-        const r = resolvePtr({ records, ptr, artifact, readFile: (f) => fs.readFileSync(f, 'utf8') })
-        if (r.ok) {
-          const v = r.value
-          if (typeof v === 'string' && v.length > limit) {
-            return { ptr, type: 'string', total: v.length, content: v.slice(0, limit) }
-          }
-          return { ptr, type: typeof v, content: v }
+      run: ({ ptr, offset = 0, limit = 4000 }) => {
+        const records = store.readAll()
+        const artifact = (id) => {
+          const rec = records.find((r) => r.cls === 'art' && r.id === id)
+          if (!rec) return null
+          return { path: resolveStored(path.dirname(store.file), rec.path), mime: rec.mime }
         }
-        // 结构化失败 → 退回字符偏移（纯文本工件）
-        const p = parsePtr(ptr)
-        const info = artifact(String(p.id))
-        if (!info) throw new Error(r.error || 'not found')
-        const text = fs.readFileSync(info.path, 'utf8')
-        const slice = text.slice(offset, offset + limit)
-        return { ptr, total: text.length, offset, returned: slice.length, content: slice }
-      } catch (e) {
-        throw new Error(`read_artifact failed for ${ptr}: ${e.message}`)
-      }
-    },
+        try {
+          const r = resolvePtr({ records, ptr, artifact, readFile: (f) => fs.readFileSync(f, 'utf8') })
+          if (r.ok) {
+            const v = r.value
+            if (typeof v === 'string' && v.length > limit) {
+              return { ptr, type: 'string', total: v.length, content: v.slice(0, limit) }
+            }
+            return { ptr, type: typeof v, content: v }
+          }
+          // 结构化失败 → 退回字符偏移（纯文本工件）
+          const p = parsePtr(ptr)
+          const info = artifact(String(p.id))
+          if (!info) throw new Error(r.error || 'not found')
+          const text = fs.readFileSync(info.path, 'utf8')
+          const slice = text.slice(offset, offset + limit)
+          return { ptr, total: text.length, offset, returned: slice.length, content: slice }
+        } catch (e) {
+          throw new Error(`read_artifact failed for ${ptr}: ${e.message}`)
+        }
+      },
+    }
+  }
+
+  if (!tools.read_ledger) {
+    tools.read_ledger = {
+      effects: 'readonly',
+      description: '结构化只读回查当前账本记录（已解码、自动过滤原始转义行与自指调用）。可按 seq 查单条，或按 cls/q 过滤最近记录。',
+      parameters: {
+        type: 'object',
+        properties: {
+          limit: { type: 'number', description: '返回条数上限，默认 20，最大 50' },
+          cls: { type: 'string', description: '按记录类型过滤，如 msg/note/call/ret/art/ev/rule/prof/ent/rel' },
+          q: { type: 'string', description: '关键词过滤（忽略大小写）' },
+          seq: { type: 'number', description: '精确查询指定 seq 的单条记录' },
+        },
+      },
+      run: ({ limit = 20, cls, q, seq } = {}) => {
+        const all = typeof store.readAll === 'function'
+          ? store.readAll()
+          : (typeof store.tail === 'function' ? store.tail(200) : [])
+
+        if (seq !== undefined && seq !== null && seq !== '') {
+          const seqNum = Number(seq)
+          if (!Number.isInteger(seqNum) || seqNum <= 0) {
+            throw new Error('seq 必须为正整数')
+          }
+          const rec = all.find((r) => r.seq === seqNum)
+          if (!rec) {
+            const err = new Error(`ENOENT: ledger seq ${seqNum} not found`)
+            err.code = 'ENOENT'
+            throw err
+          }
+          return sanitizeLedgerRecord(rec, 1200)
+        }
+
+        const selfCallIds = new Set()
+        for (const r of all) {
+          if (r.cls === 'call' && r.tool === 'read_ledger' && r.id) {
+            selfCallIds.add(r.id)
+          }
+        }
+
+        const clsFilter = typeof cls === 'string' ? cls.trim() : ''
+        const qLower = typeof q === 'string' ? q.trim().toLowerCase() : ''
+
+        const matched = []
+        for (const r of all) {
+          if (r.cls === 'call' && r.tool === 'read_ledger') continue
+          if (r.cls === 'ret' && selfCallIds.has(r.of)) continue
+          if (clsFilter && r.cls !== clsFilter) continue
+          const clean = sanitizeLedgerRecord(r, 1200)
+          if (qLower && !stableStringify(clean).toLowerCase().includes(qLower)) continue
+          matched.push(clean)
+        }
+
+        const total = matched.length
+        const capped = Math.min(50, Math.max(1, Math.trunc(Number(limit) || 20)))
+        const candidates = matched.slice(-capped)
+        const items = []
+        let truncated = total > candidates.length
+
+        for (let i = candidates.length - 1; i >= 0; i--) {
+          const item = candidates[i]
+          const nextItems = [item, ...items]
+          const nextTruncated = truncated || i > 0
+          const probe = stableStringify({
+            count: nextItems.length,
+            total,
+            truncated: nextTruncated,
+            items: nextItems,
+          })
+          if (probe.length > 6000) {
+            if (items.length === 0) {
+              items.unshift(sanitizeLedgerRecord(item, 400))
+            }
+            truncated = true
+            break
+          }
+          items.unshift(item)
+        }
+
+        return { count: items.length, total, truncated, items }
+      },
+    }
   }
   return tools
 }
@@ -120,20 +230,36 @@ export function createTooling(ctx) {
       preEvents.push({ cls: 'ev', id: 'ev-write-' + callId, kind: 'human', src: 'policy', detail: `write-effect allowed: ${name}` })
     }
 
+    if (signal?.aborted) {
+      return { callId, name, kind: 'ret', status: 'interrupted', val: 'aborted', code: 'ABORTED', evKind: 'limit', preEvents }
+    }
+
     const timeoutMs = tool.timeoutMs ?? 30000
     let timer
+    let onAbort
     try {
-      const result = await Promise.race([
-        Promise.resolve(tool.run(args, { signal })),
+      const toolPromise = Promise.resolve().then(() => tool.run(args, { signal }))
+      toolPromise.catch(() => {})
+      const racers = [
+        toolPromise,
         new Promise((_, rej) => {
           timer = setTimeout(() => { const e = new Error('timeout ' + timeoutMs + 'ms'); e.code = 'TIMEOUT'; rej(e) }, timeoutMs)
         }),
-      ])
+      ]
+      if (signal) {
+        racers.push(new Promise((_, rej) => {
+          onAbort = () => { const e = new Error('aborted'); e.code = 'ABORTED'; rej(e) }
+          signal.addEventListener('abort', onAbort, { once: true })
+        }))
+      }
+      const result = await Promise.race(racers)
       clearTimeout(timer)
+      if (onAbort && signal) signal.removeEventListener('abort', onAbort)
       return { callId, name, kind: 'ret', status: 'ok', result, preEvents }
     } catch (e) {
       clearTimeout(timer)
-      const aborted = signal?.aborted || e.message === 'aborted'
+      if (onAbort && signal) signal.removeEventListener('abort', onAbort)
+      const aborted = signal?.aborted || e.message === 'aborted' || e.code === 'ABORTED'
       return {
         callId, name, kind: 'ret',
         status: aborted ? 'interrupted' : 'err',
@@ -159,7 +285,7 @@ export function createTooling(ctx) {
     const result = r.result
     const isObj = result !== null && typeof result === 'object'
     const text = typeof result === 'string' ? result : stableStringify(result)
-    const inlineLimit = Math.min(getBudgetTokens() * 0.25 * 3, 12000)
+    const inlineLimit = Math.min(getBudgetTokens() * 0.25 * 3, 12800)
 
     if (text.length > inlineLimit) {
       const artId = 'a' + (store.lastSeq + 1)
@@ -202,7 +328,10 @@ export function createTooling(ctx) {
     }
 
     const out = []
-    for (const c of callList) out.push(recordTool(await execTool(c.id, c.name, c.arguments || {}, signal)))
+    for (const c of callList) {
+      if (signal?.aborted) break
+      out.push(recordTool(await execTool(c.id, c.name, c.arguments || {}, signal)))
+    }
     return out
   }
 

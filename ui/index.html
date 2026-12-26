@@ -13,7 +13,7 @@
   <!-- 极简顶栏（41px，无缝衔接 Windows 11 原生暗色标题栏叠加） -->
   <header class="topbar" id="topbar">
     <div class="topbar-left">
-      <button type="button" class="icon-btn rail-toggle" id="btn-rail" title="切换左侧回合栏" aria-label="切换左侧回合栏">
+      <button type="button" class="icon-btn rail-toggle" id="btn-rail" title="切换左侧回合栏 (Ctrl+B)" aria-label="切换左侧回合栏">
         <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/></svg>
       </button>
       <button type="button" class="brand" id="btn-brand-home" title="Elysee 主页">
@@ -44,14 +44,14 @@
         <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.5l5.5 2.2v4.1c0 3.3-2.3 5.5-5.5 6.7-3.2-1.2-5.5-3.4-5.5-6.7V3.7L8 1.5z"/></svg>
         <span id="sandbox-label">沙箱: workspace</span>
       </button>
-      <button type="button" class="model-pill" id="model-pill" title="点击打开模型、沙箱、副循环与审批设置">
+      <button type="button" class="model-pill" id="model-pill" title="点击打开模型、沙箱、副循环与审批设置 (Ctrl+,)">
         <span class="status-dot" id="key-dot"></span>
         <span id="model-name">—</span>
       </button>
       <button type="button" class="icon-btn" id="btn-sidechat" title="侧边支线问答 (Ctrl+;)" aria-label="侧边支线问答">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5h11v7h-5l-3 2.5v-2.5h-3z"/></svg>
       </button>
-      <button type="button" class="icon-btn drawer-toggle" id="btn-drawer" title="切换右侧工作台检视面板" aria-label="切换右侧检视面板">
+      <button type="button" class="icon-btn drawer-toggle" id="btn-drawer" title="切换右侧工作台检视面板 (Ctrl+Shift+B)" aria-label="切换右侧检视面板">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/></svg>
       </button>
     </div>
@@ -115,6 +115,13 @@
               <span id="home-sandbox-badge">沙箱: workspace</span>
             </button>
           </div>
+          <div class="home-key-guide hidden" id="home-key-guide" role="region" aria-label="首次使用配置引导">
+            <div class="home-key-guide-text">
+              <strong>尚未配置模型 API Key</strong>
+              <span>完成模型接口与密钥配置后即可开始对话与记忆巩固</span>
+            </div>
+            <button type="button" class="primary-btn sm" id="btn-home-setup">配置模型与密钥</button>
+          </div>
         </div>
       </section>
 
@@ -160,7 +167,7 @@
                 <svg class="branch-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.5" r="2"/><circle cx="11.5" cy="5.5" r="2"/><circle cx="4.5" cy="12.5" r="2"/><path d="M4.5 5.5v5M11.5 7.5c0 2.5-3 2.5-7 3"/></svg>
                 <label class="sr-only" for="branch-select">分支</label>
                 <select id="branch-select" class="composer-select" title="切换活跃分支"></select>
-                <button type="button" class="icon-btn xs" id="btn-fork-head" title="从当前位置开新分支" aria-label="开新分支">
+                <button type="button" class="icon-btn xs" id="btn-fork-head" title="从当前位置开新分支 (Ctrl+N)" aria-label="开新分支">
                   <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3v10M5 8h5a2 2 0 0 1 2 2v3M10 11l2 2 2-2"/></svg>
                 </button>
               </div>
@@ -423,14 +430,23 @@
 
   </div>
 
-  <!-- 隐藏的老式底栏（保留节点供 JS 引用，样式设 display: none 释放画布空间） -->
-  <footer class="bottom" id="bottombar">
-    <span class="bottom-file" id="file">—</span>
-    <span class="bottom-sep" aria-hidden="true">·</span>
-    <span id="bottom-stats">—</span>
-    <span class="grow"></span>
-    <a class="bottom-link" href="/api/export?format=jsonl" download>导出 jsonl</a>
-    <a class="bottom-link" href="/api/export?format=ft" download>导出微调样本</a>
+  <!-- 极低噪正式版状态底栏（26px） -->
+  <footer class="statusbar" id="statusbar" aria-label="系统状态栏">
+    <div class="statusbar-left">
+      <span class="sb-ver" id="sb-version">Elysee v1.0.0</span>
+      <span class="sb-sep" aria-hidden="true">·</span>
+      <span class="sb-item" id="sb-ledger">main.elys · 沙箱: workspace</span>
+      <span class="sb-sep hidden" id="sb-metrics-sep" aria-hidden="true">·</span>
+      <span class="sb-metrics hidden" id="sb-metrics"></span>
+    </div>
+    <div class="statusbar-right">
+      <button type="button" class="sb-btn" id="btn-diagnostics" title="系统诊断、账本体检与一键备份">诊断</button>
+      <button type="button" class="sb-btn" id="btn-shortcuts" title="快捷键速查 (Ctrl+/ 或 ?)">快捷键 (?)</button>
+      <span class="sb-sep" aria-hidden="true">·</span>
+      <a class="sb-link" href="/api/export?format=elys" download title="导出 .elys 账本">.elys</a>
+      <a class="sb-link" href="/api/export?format=jsonl" download title="导出 JSONL">.jsonl</a>
+      <a class="sb-link" href="/api/export?format=ft" download title="导出微调样本">微调样本</a>
+    </div>
   </footer>
 
 </div>
