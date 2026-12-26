@@ -16,6 +16,14 @@ function el(tag, className, text) {
  */
 export async function copyText(text) {
   const value = String(text ?? '');
+  if (typeof window !== 'undefined' && typeof window.elyseeDesktop?.clipboardWriteText === 'function') {
+    try {
+      const ok = await window.elyseeDesktop.clipboardWriteText(value);
+      if (ok) return true;
+    } catch {
+      // 回退到 Web Clipboard API
+    }
+  }
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(value);

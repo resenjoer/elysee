@@ -19,4 +19,6 @@ contextBridge.exposeInMainWorld('elyseeDesktop', {
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   openPath: (p) => ipcRenderer.invoke('shell:openPath', p),
   getVersion: () => ipcRenderer.invoke('app:version'),
+  clipboardWriteText: (text) => ipcRenderer.invoke('clipboard:writeText', text),
+  clipboardReadText: () => ipcRenderer.invoke('clipboard:readText'),
 })

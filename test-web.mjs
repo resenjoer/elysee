@@ -979,5 +979,157 @@ console.log('\n[22] maxSteps / maxToolCalls 配置持久化、无限制 15 次�
   mockCotApi.close()
 }
 
+console.log('\n[23] GET /api/ledger/raw 与 GET /api/export?format=elys\n')
+{
+  const rawDir = path.join(DIR, 'raw-dir')
+  fs.mkdirSync(rawDir, { recursive: true })
+  const missingLedger = path.join(rawDir, 'missing.elys')
+  const rawLedger = path.join(rawDir, 'sample.elys')
+
+  // 先测不存在的空账本保护
+  const sMissing = createServer({ file: missingLedger, port: 0, adapterFactory: streaming })
+  const pMissing = await sMissing.listen()
+  const baseMissing = `http://127.0.0.1:${pMissing}`
+  const mRaw = await (await fetch(baseMissing + '/api/ledger/raw')).json()
+  ok('空/未落盘账本 /api/ledger/raw 安全返回 0 行',
+    mRaw.ok === true
+    && mRaw.name === 'missing.elys'
+    && mRaw.bytes === 0
+    && mRaw.totalLines === 0
+    && mRaw.matchedLines === 0
+    && mRaw.startLine === 1
+    && mRaw.endLine === 0
+    && mRaw.hasPrev === false
+    && mRaw.hasNext === false
+    && mRaw.truncated === false
+    && Array.isArray(mRaw.lines)
+    && mRaw.lines.length === 0,
+    JSON.stringify(mRaw))
+  const mExp = await fetch(baseMissing + '/api/export?format=elys')
+  const mExpText = await mExp.text()
+  ok('空/未落盘账本 /api/export?format=elys 返回 elys/1\\n',
+    mExp.status === 200
+    && (mExp.headers.get('content-type') || '').includes('text/plain')
+    && (mExp.headers.get('content-disposition') || '').includes('missing.elys')
+    && mExpText === 'elys/1\n',
+    JSON.stringify({ status: mExp.status, mExpText }))
+  await sMissing.close()
+
+  // 创建含多条记录的真实 .elys 账本
+  const stRaw = ElysStore.create(rawLedger)
+  for (let i = 1; i <= 12; i++) {
+    stRaw.append({
+      cls: 'note',
+      id: `n-${i}`,
+      role: i % 2 === 0 ? 'assistant' : 'user',
+      val: i === 5 ? 'AlphaNeedle Keyword Line' : `第${i}条原始记录`,
+    }, { validate: true })
+  }
+  stRaw.sync?.()
+  stRaw.close()
+
+  const sRaw = createServer({ file: rawLedger, port: 0, adapterFactory: streaming })
+  const pRaw = await sRaw.listen()
+  const baseRaw = `http://127.0.0.1:${pRaw}`
+  const rget = async (u) => { const r = await fetch(baseRaw + u); return { status: r.status, body: await r.json() } }
+
+  // 1) 默认末尾页（limit=5，共 13 行：1 header + 12 records）
+  const tailRes = await rget('/api/ledger/raw?limit=5')
+  ok('默认末尾页返回最新 5 行且含真实行号',
+    tailRes.status === 200
+    && tailRes.body.ok === true
+    && tailRes.body.name === 'sample.elys'
+    && tailRes.body.totalLines === 13
+    && tailRes.body.matchedLines === 13
+    && tailRes.body.startLine === 9
+    && tailRes.body.endLine === 13
+    && tailRes.body.hasPrev === true
+    && tailRes.body.hasNext === false
+    && tailRes.body.lines.length === 5
+    && tailRes.body.lines[0].lineNo === 9
+    && tailRes.body.lines[4].lineNo === 13
+    && tailRes.body.lines[4].text.startsWith('12 '),
+    JSON.stringify(tailRes.body))
+
+  // 2) 指定 startLine + limit 翻页
+  const page1 = await rget('/api/ledger/raw?startLine=1&limit=4')
+  ok('startLine=1&limit=4 返回前 4 行（含 elys/1 头）',
+    page1.status === 200
+    && page1.body.startLine === 1
+    && page1.body.endLine === 4
+    && page1.body.hasPrev === false
+    && page1.body.hasNext === true
+    && page1.body.lines[0].lineNo === 1
+    && page1.body.lines[0].text === 'elys/1'
+    && page1.body.lines[3].lineNo === 4,
+    JSON.stringify(page1.body))
+
+  const page2 = await rget('/api/ledger/raw?startLine=5&limit=4')
+  ok('startLine=5&limit=4 翻页正确',
+    page2.status === 200
+    && page2.body.startLine === 5
+    && page2.body.endLine === 8
+    && page2.body.hasPrev === true
+    && page2.body.hasNext === true
+    && page2.body.lines[0].lineNo === 5,
+    JSON.stringify(page2.body))
+
+  // 3) q 大小写不敏感搜索过滤并保留真实行号
+  const qRes = await rget('/api/ledger/raw?q=alphaneedle')
+  ok('q 搜索忽略大小写并返回真实行号',
+    qRes.status === 200
+    && qRes.body.matchedLines === 1
+    && qRes.body.lines.length === 1
+    && qRes.body.lines[0].lineNo === 6
+    && qRes.body.lines[0].text.includes('AlphaNeedle'),
+    JSON.stringify(qRes.body))
+
+  // 4) seq 精准按行头匹配单条（seq=1 不会误匹配 seq=10/11/12）
+  const seq1 = await rget('/api/ledger/raw?seq=1')
+  ok('seq=1 精准匹配单条且不误匹配 10/11/12',
+    seq1.status === 200
+    && seq1.body.matchedLines === 1
+    && seq1.body.lines.length === 1
+    && seq1.body.lines[0].lineNo === 2
+    && /^1\s/.test(seq1.body.lines[0].text),
+    JSON.stringify(seq1.body))
+  ok('非法 seq=0 返回 400', (await rget('/api/ledger/raw?seq=0')).status === 400)
+
+  // 5) 忽略任意路径参数，严格只读当前 activeFile
+  const evilPathRes = await rget('/api/ledger/raw?file=../web.mjs&path=../package.json')
+  ok('传入伪造路径参数仍严格只读当前账本',
+    evilPathRes.status === 200 && evilPathRes.body.name === 'sample.elys',
+    JSON.stringify(evilPathRes.body))
+
+  // 6) GET /api/export?format=elys 返回真实 .elys 文件内容
+  const expRes = await fetch(baseRaw + '/api/export?format=elys')
+  const expText = await expRes.text()
+  const diskText = fs.readFileSync(rawLedger, 'utf8')
+  ok('/api/export?format=elys 返回真实 .elys 原文与下载头',
+    expRes.status === 200
+    && (expRes.headers.get('content-type') || '').includes('text/plain')
+    && (expRes.headers.get('content-disposition') || '').includes('sample.elys')
+    && expText === diskText,
+    `len=${expText.length} vs ${diskText.length}`)
+
+  // 7) 单次返回字符硬保护（超过 260000 字符截断并标记 truncated: true）
+  const bigLedger = path.join(rawDir, 'big.elys')
+  const stBig = ElysStore.create(bigLedger)
+  const chunkStr = 'X'.repeat(100000)
+  for (let i = 1; i <= 4; i++) {
+    stBig.append({ cls: 'note', id: `big-${i}`, role: 'user', val: chunkStr }, { validate: true })
+  }
+  stBig.sync?.(); stBig.close()
+  await sRaw.close()
+
+  const sBig = createServer({ file: bigLedger, port: 0, adapterFactory: streaming })
+  const pBig = await sBig.listen()
+  const bigRes = await (await fetch(`http://127.0.0.1:${pBig}/api/ledger/raw?startLine=1&limit=10`)).json()
+  ok('超过 260000 字符触发截断保护并标记 truncated=true',
+    bigRes.ok === true && bigRes.truncated === true && bigRes.hasNext === true && bigRes.lines.length < 5,
+    JSON.stringify({ truncated: bigRes.truncated, count: bigRes.lines.length, hasNext: bigRes.hasNext }))
+  await sBig.close()
+}
+
 console.log(`\n结果：通过 ${pass} / 失败 ${fail}`)
 process.exit(fail ? 1 : 0)

@@ -364,28 +364,60 @@
 
       <!-- Tab: 原始 ELYS 账本流 -->
       <div class="drawer-panel" id="panel-ledger">
-        <div class="panel-head">
-          <h2>原始 ELYS 记录</h2>
-          <p class="panel-sub">elys/1 只追加原始日志，按分类筛选与增量查看。</p>
+        <div class="panel-head-row">
+          <div>
+            <h2>ELYS 账本</h2>
+            <p class="panel-sub">elys/1 只追加原始日志，支持真实原文与结构化视图。</p>
+          </div>
+          <div class="segmented-tabs" id="ledger-mode-tabs" role="tablist" aria-label="账本查看模式">
+            <button type="button" class="seg-btn active" data-mode="raw" role="tab" aria-selected="true">.elys 原文</button>
+            <button type="button" class="seg-btn" data-mode="structured" role="tab" aria-selected="false">结构化记录</button>
+          </div>
         </div>
-        <div class="ledger-controls">
-          <select id="rec-cls" class="pill-select">
-            <option value="">全部分类</option>
-            <option value="msg">msg 回合</option>
-            <option value="note">note 文本/语义</option>
-            <option value="call">call 调用</option>
-            <option value="ret">ret 返回</option>
-            <option value="art">art 工件</option>
-            <option value="ev">ev 事件</option>
-            <option value="rule">rule 规则</option>
-            <option value="prof">prof 画像</option>
-            <option value="ent">ent 实体</option>
-            <option value="rel">rel 关系</option>
-          </select>
-          <input id="rec-since" type="number" class="num-input" placeholder="起始 seq" min="0">
-          <button type="button" class="ghost-btn" id="btn-rec-load">载入</button>
+
+        <!-- 模式 1：真实 .elys 原文（默认） -->
+        <div class="ledger-subpane" id="ledger-raw-pane">
+          <div class="raw-meta-bar" id="raw-ledger-meta">载入账本原文中…</div>
+          <div class="raw-toolbar">
+            <input id="raw-q" type="search" class="text-input" placeholder="筛选关键字…" autocomplete="off" spellcheck="false">
+            <button type="button" class="ghost-btn" id="btn-raw-filter">筛选</button>
+          </div>
+          <div class="raw-toolbar-actions">
+            <button type="button" class="ghost-btn" id="btn-raw-first">开头</button>
+            <button type="button" class="ghost-btn" id="btn-raw-prev">上一页</button>
+            <button type="button" class="ghost-btn" id="btn-raw-next">下一页</button>
+            <button type="button" class="ghost-btn" id="btn-raw-tail">末尾</button>
+            <button type="button" class="ghost-btn" id="btn-raw-wrap" aria-pressed="false">自动换行</button>
+            <button type="button" class="ghost-btn" id="btn-raw-wide">宽屏</button>
+            <button type="button" class="ghost-btn" id="btn-raw-copy">复制</button>
+            <a class="ghost-btn raw-dl-link" id="btn-raw-download" href="/api/export?format=elys" download>下载 .elys</a>
+          </div>
+          <div class="raw-code-box" id="raw-code-box">
+            <div class="empty-note">载入 .elys 原文中…</div>
+          </div>
         </div>
-        <div class="panel-list mono-list" id="records-list"></div>
+
+        <!-- 模式 2：结构化记录 -->
+        <div class="ledger-subpane hidden" id="ledger-structured-pane">
+          <div class="ledger-controls">
+            <select id="rec-cls" class="pill-select">
+              <option value="">全部分类</option>
+              <option value="msg">msg 回合</option>
+              <option value="note">note 文本/语义</option>
+              <option value="call">call 调用</option>
+              <option value="ret">ret 返回</option>
+              <option value="art">art 工件</option>
+              <option value="ev">ev 事件</option>
+              <option value="rule">rule 规则</option>
+              <option value="prof">prof 画像</option>
+              <option value="ent">ent 实体</option>
+              <option value="rel">rel 关系</option>
+            </select>
+            <input id="rec-since" type="number" class="num-input" placeholder="起始 seq" min="0">
+            <button type="button" class="ghost-btn" id="btn-rec-load">载入</button>
+          </div>
+          <div class="panel-list mono-list" id="records-list"></div>
+        </div>
       </div>
     </aside>
 

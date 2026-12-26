@@ -131,6 +131,108 @@ const FS_SKIP = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'dist',
 const FS_MAX_ITEMS = 400
 const FS_MAX_CHARS = 64000
 const GIT_MAX_DIFF = 80000
+const RAW_LEDGER_MAX_CHARS = 260000
+
+/** 只读分页读取真实 .elys 账本原文（仅限当前 activeFile，不接受路径参数） */
+function readRawLedgerPage(file, { limit = 250, startLine = null, tail = false, q = '', seq = null } = {}) {
+  const name = path.basename(file || '') || 'ledger.elys'
+  const query = String(q || '').trim()
+  if (!file || !fs.existsSync(file)) {
+    return {
+      ok: true, name, bytes: 0, totalLines: 0, matchedLines: 0,
+      startLine: 1, endLine: 0, limit, q: query,
+      hasPrev: false, hasNext: false, truncated: false, lines: [],
+    }
+  }
+  const buf = fs.readFileSync(file)
+  const bytes = buf.length
+  const rawLines = buf.toString('utf8').split(/\r?\n/)
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop()
+  const totalLines = rawLines.length
+
+  const seqRe = seq ? new RegExp(`^\\s*${seq}(?:\\s|$)`) : null
+  const qLower = query.toLowerCase()
+  const matched = []
+  for (let i = 0; i < rawLines.length; i++) {
+    const text = rawLines[i]
+    if (seqRe && !seqRe.test(text)) continue
+    if (qLower && !text.toLowerCase().includes(qLower)) continue
+    matched.push({ lineNo: i + 1, text })
+  }
+  const matchedLines = matched.length
+  if (matchedLines === 0) {
+    return {
+      ok: true, name, bytes, totalLines, matchedLines: 0,
+      startLine: 1, endLine: 0, limit, q: query,
+      hasPrev: false, hasNext: false, truncated: false, lines: [],
+    }
+  }
+
+  if (tail || startLine === null) {
+    const endIdx = matchedLines
+    const minStart = Math.max(0, endIdx - limit)
+    let chars = 0
+    let startIdx = endIdx
+    let truncated = false
+    for (let i = endIdx - 1; i >= minStart; i--) {
+      const len = matched[i].text.length
+      if (chars + len > RAW_LEDGER_MAX_CHARS) {
+        if (startIdx === endIdx) startIdx = i
+        truncated = true
+        break
+      }
+      chars += len
+      startIdx = i
+    }
+    const lines = matched.slice(startIdx, endIdx).map((item) => (
+      truncated && startIdx === endIdx - 1 && item.text.length > RAW_LEDGER_MAX_CHARS
+        ? { lineNo: item.lineNo, text: item.text.slice(0, RAW_LEDGER_MAX_CHARS) }
+        : item
+    ))
+    return {
+      ok: true, name, bytes, totalLines, matchedLines,
+      startLine: startIdx + 1, endLine: endIdx, limit, q: query,
+      hasPrev: startIdx > 0, hasNext: false, truncated, lines,
+    }
+  }
+
+  const reqStart = Math.max(1, startLine)
+  const startIdx = reqStart - 1
+  if (startIdx >= matchedLines) {
+    return {
+      ok: true, name, bytes, totalLines, matchedLines,
+      startLine: reqStart, endLine: reqStart - 1, limit, q: query,
+      hasPrev: matchedLines > 0, hasNext: false, truncated: false, lines: [],
+    }
+  }
+
+  const maxEndIdx = Math.min(matchedLines, startIdx + limit)
+  const lines = []
+  let chars = 0
+  let truncated = false
+  for (let i = startIdx; i < maxEndIdx; i++) {
+    const item = matched[i]
+    if (chars + item.text.length > RAW_LEDGER_MAX_CHARS) {
+      if (lines.length === 0) {
+        lines.push({ lineNo: item.lineNo, text: item.text.slice(0, RAW_LEDGER_MAX_CHARS) })
+      }
+      truncated = true
+      break
+    }
+    chars += item.text.length
+    lines.push(item)
+  }
+  return {
+    ok: true, name, bytes, totalLines, matchedLines,
+    startLine: startIdx + 1,
+    endLine: startIdx + lines.length,
+    limit, q: query,
+    hasPrev: startIdx > 0,
+    hasNext: (startIdx + lines.length) < matchedLines,
+    truncated,
+    lines,
+  }
+}
 
 export function maskKey(k) {
   const s = String(k || '').trim()
@@ -1260,8 +1362,42 @@ export function createServer({ file, port = 4317, workspace, configPath, adapter
         return json(res, { branch, pending: pendingRecords(recs).length, semantics, entities, relations })
       }
 
+      if (p === '/api/ledger/raw') {
+        const limitRaw = url.searchParams.get('limit')
+        const limitNum = limitRaw === null || limitRaw === '' ? 250 : Number(limitRaw)
+        const limit = Number.isFinite(limitNum) ? Math.min(1000, Math.max(1, Math.trunc(limitNum))) : 250
+        const startRaw = url.searchParams.get('startLine')
+        const tail = url.searchParams.get('tail') === '1' || startRaw === null || startRaw === ''
+        let startLine = null
+        if (!tail && startRaw !== null && startRaw !== '') {
+          const parsed = Number(startRaw)
+          startLine = Number.isFinite(parsed) ? Math.max(1, Math.trunc(parsed)) : 1
+        }
+        const q = url.searchParams.get('q') || ''
+        const seqRaw = url.searchParams.get('seq')
+        let seq = null
+        if (seqRaw !== null && seqRaw !== '') {
+          const parsedSeq = Number(seqRaw)
+          if (!Number.isInteger(parsedSeq) || parsedSeq <= 0) {
+            return json(res, { ok: false, error: 'seq 必须为正整数' }, 400)
+          }
+          seq = parsedSeq
+        }
+        return json(res, readRawLedgerPage(activeFile, { limit, startLine, tail, q, seq }))
+      }
+
       if (p === '/api/export') {
         const fmt = url.searchParams.get('format') || 'jsonl'
+        if (fmt === 'elys') {
+          const fileName = (path.basename(activeFile) || 'ledger.elys').replace(/"/g, '')
+          res.writeHead(200, {
+            'content-type': 'text/plain; charset=utf-8',
+            'content-disposition': `attachment; filename="${fileName}"`,
+            'cache-control': 'no-store',
+          })
+          if (!fs.existsSync(activeFile)) return res.end('elys/1\n')
+          return fs.createReadStream(activeFile).pipe(res)
+        }
         const { recs } = readVisibleRecords(url.searchParams.get('branch'))
         const body = fmt === 'ft' ? toJsonl(toFinetune(recs)) : toJsonl(recs)
         res.writeHead(200, {

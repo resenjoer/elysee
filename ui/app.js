@@ -80,6 +80,99 @@ function splitThinking(raw) {
   return { thinking, answer, inThinking }
 }
 
+function attachAutoScroll(box, { threshold = 44, onPinChange = null } = {}) {
+  let pinned = true
+  let interacting = false
+  let programmaticUntil = 0
+
+  const setPinned = (next) => {
+    if (pinned === next) return
+    pinned = next
+    if (onPinChange) onPinChange(pinned)
+  }
+
+  const scrollBottom = (smooth) => {
+    if (smooth) {
+      programmaticUntil = Date.now() + 500
+      box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' })
+    } else {
+      programmaticUntil = 0
+      box.scrollTop = box.scrollHeight
+    }
+  }
+
+  const onScroll = () => {
+    const dist = box.scrollHeight - box.scrollTop - box.clientHeight
+    if (dist <= threshold) {
+      programmaticUntil = 0
+      setPinned(true)
+    } else if (Date.now() >= programmaticUntil) {
+      setPinned(false)
+    }
+  }
+
+  const onWheel = (e) => {
+    if (e.deltaY < 0 && box.scrollHeight > box.clientHeight + 2) {
+      programmaticUntil = 0
+      setPinned(false)
+    }
+  }
+
+  const endInteract = () => {
+    interacting = false
+  }
+
+  const onTouchStart = () => {
+    if (box.scrollHeight <= box.clientHeight + 2) return
+    programmaticUntil = 0
+    interacting = true
+  }
+
+  const onPointerDown = (e) => {
+    if (box.scrollHeight <= box.clientHeight + 2) return
+    const rect = box.getBoundingClientRect()
+    if (e.clientX >= rect.left + box.clientWidth - 2) {
+      programmaticUntil = 0
+      setPinned(false)
+      interacting = true
+      window.addEventListener('pointerup', endInteract, { once: true, passive: true })
+      window.addEventListener('pointercancel', endInteract, { once: true, passive: true })
+    }
+  }
+
+  box.addEventListener('scroll', onScroll, { passive: true })
+  box.addEventListener('wheel', onWheel, { passive: true })
+  box.addEventListener('touchstart', onTouchStart, { passive: true })
+  box.addEventListener('touchend', endInteract, { passive: true })
+  box.addEventListener('touchcancel', endInteract, { passive: true })
+  box.addEventListener('pointerdown', onPointerDown, { passive: true })
+
+  return {
+    follow(smooth = false) {
+      if (!pinned || interacting) return
+      scrollBottom(smooth)
+    },
+    pinAndScroll(smooth = false) {
+      interacting = false
+      setPinned(true)
+      scrollBottom(smooth)
+    },
+    isPinned() {
+      return pinned
+    },
+    destroy() {
+      box.removeEventListener('scroll', onScroll)
+      box.removeEventListener('wheel', onWheel)
+      box.removeEventListener('touchstart', onTouchStart)
+      box.removeEventListener('touchend', endInteract)
+      box.removeEventListener('touchcancel', endInteract)
+      box.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('pointerup', endInteract)
+      window.removeEventListener('pointercancel', endInteract)
+    },
+  }
+}
+
 function createThinkingStrip(initialText = '', labelText = '已思考') {
   const wrap = el('details', 'thinking-strip')
   wrap.open = false
@@ -89,19 +182,51 @@ function createThinkingStrip(initialText = '', labelText = '已思考') {
   sum.append(dot, label)
   const body = el('div', 'thinking-body', initialText)
   wrap.append(sum, body)
-  return { wrap, label, body }
+  return { wrap, sum, label, body }
 }
 
 function createLiveThinkingController() {
-  const { wrap, label, body } = createThinkingStrip('', '')
+  const { wrap, sum, label, body } = createThinkingStrip('', '')
   wrap.classList.add('hidden')
   wrap.open = false
+
+  const jumpBtn = el('button', 'thinking-jump hidden', '↓ 最新')
+  jumpBtn.type = 'button'
+  jumpBtn.title = '跳到最新思考内容'
+  sum.append(jumpBtn)
 
   let startedAt = 0
   let elapsedText = ''
   let timer = null
   let finished = false
+  let streamingActive = false
   let lastBodyText = ''
+
+  const syncJumpBtn = () => {
+    const canScroll = body.scrollHeight > body.clientHeight + 2
+    const show = wrap.open && streamingActive && !finished && !bodyScroller.isPinned() && canScroll
+    jumpBtn.classList.toggle('hidden', !show)
+  }
+
+  const bodyScroller = attachAutoScroll(body, {
+    threshold: 32,
+    onPinChange: () => syncJumpBtn(),
+  })
+
+  jumpBtn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (!wrap.open) wrap.open = true
+    bodyScroller.pinAndScroll(true)
+    syncJumpBtn()
+  })
+
+  wrap.addEventListener('toggle', () => {
+    if (wrap.open) {
+      bodyScroller.pinAndScroll(false)
+    }
+    syncJumpBtn()
+  })
 
   const stopTimer = () => {
     if (timer) {
@@ -116,7 +241,9 @@ function createLiveThinkingController() {
       elapsedText = ((Date.now() - startedAt) / 1000).toFixed(1)
     }
     finished = true
+    streamingActive = false
     wrap.classList.remove('is-active')
+    syncJumpBtn()
     if (lastBodyText) {
       label.textContent = elapsedText ? `已思考 · ${elapsedText}s` : '已思考'
     } else {
@@ -131,7 +258,11 @@ function createLiveThinkingController() {
       lastBodyText = thinkingText
       body.textContent = thinkingText
     }
-    if (isActive && !hasAnswer) {
+    streamingActive = Boolean(isActive && !hasAnswer)
+    if (wrap.open && bodyScroller.isPinned()) {
+      bodyScroller.follow(false)
+    }
+    if (streamingActive) {
       if (!startedAt) startedAt = Date.now()
       finished = false
       wrap.classList.add('is-active')
@@ -142,8 +273,11 @@ function createLiveThinkingController() {
           label.textContent = `思考中… ${((Date.now() - startedAt) / 1000).toFixed(1)}s`
         }, 200)
       }
+      syncJumpBtn()
     } else if (thinkingText) {
       finish()
+    } else {
+      syncJumpBtn()
     }
   }
 
@@ -214,6 +348,15 @@ const state = {
   sideChat: { open: false, branch: null, streaming: false, abortCtrl: null },
   activeApproval: null,
   reasoningCache: new Map(),
+  ledgerViewMode: 'raw',
+  rawLedger: {
+    q: '',
+    startLine: null,
+    tail: true,
+    limit: 250,
+    wrap: false,
+    lastData: null,
+  },
 }
 
 /* ==================== 网络与提示 ==================== */
@@ -510,7 +653,7 @@ async function refreshActiveDrawerData() {
       state.semantic = await apiGet('/api/semantic')
       renderMemoryPanel()
     } else if (state.drawerTab === 'ledger') {
-      await loadRawRecords()
+      await loadLedgerPanel()
     }
   } catch (e) {
     toast('刷新检视面板失败：' + e.message, 'err')
@@ -1216,9 +1359,18 @@ function isNearBottom(box, threshold = 90) {
   return box.scrollHeight - box.scrollTop - box.clientHeight <= threshold
 }
 
-function scrollChatToBottom(smooth = false) {
+let feedScroller = null
+function getFeedScroller() {
   const feed = $('chat-feed')
-  feed.scrollTo({ top: feed.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
+  if (!feedScroller && feed) {
+    feedScroller = attachAutoScroll(feed, { threshold: 64 })
+  }
+  return feedScroller
+}
+
+function scrollChatToBottom(smooth = false) {
+  const scroller = getFeedScroller()
+  if (scroller) scroller.pinAndScroll(smooth)
 }
 
 function buildChatTurnNode(t) {
@@ -1301,8 +1453,9 @@ function buildChatTurnNode(t) {
 
 function renderChatFeed({ keepScroll = false } = {}) {
   const feed = $('chat-feed')
+  const scroller = getFeedScroller()
   const prevTop = feed.scrollTop
-  const wasAtBottom = isNearBottom(feed)
+  const wasAtBottom = isNearBottom(feed, 64)
   feed.textContent = ''
 
   if (!state.turns.length) {
@@ -1334,7 +1487,7 @@ function renderChatFeed({ keepScroll = false } = {}) {
   feed.append(frag)
 
   if (keepScroll && !wasAtBottom) feed.scrollTop = prevTop
-  else scrollChatToBottom(false)
+  else if (scroller) scroller.pinAndScroll(false)
 }
 
 /* ==================== 视图 2：回合审计 ==================== */
@@ -1716,6 +1869,310 @@ function renderBranchesPanel() {
   }
 }
 
+function appendHighlightedText(parent, text, query) {
+  const str = String(text ?? '')
+  const q = String(query || '').trim()
+  if (!q) {
+    parent.append(document.createTextNode(str))
+    return
+  }
+  const lowerStr = str.toLowerCase()
+  const lowerQ = q.toLowerCase()
+  let pos = 0
+  while (pos < str.length) {
+    const idx = lowerStr.indexOf(lowerQ, pos)
+    if (idx === -1) {
+      parent.append(document.createTextNode(str.slice(pos)))
+      break
+    }
+    if (idx > pos) parent.append(document.createTextNode(str.slice(pos, idx)))
+    parent.append(el('mark', 'raw-hit', str.slice(idx, idx + q.length)))
+    pos = idx + q.length
+  }
+}
+
+function renderRawCodeLines(box, lines, { query = '', wrap = false, emptyText = '暂无原始账本内容。' } = {}) {
+  box.classList.toggle('wrap', Boolean(wrap))
+  box.textContent = ''
+  if (!lines || !lines.length) {
+    box.append(el('div', 'empty-note', emptyText))
+    return
+  }
+  const frag = document.createDocumentFragment()
+  for (const item of lines) {
+    const row = el('div', 'raw-line')
+    row.append(el('span', 'raw-lineno', String(item.lineNo)))
+    const txt = el('span', 'raw-text')
+    appendHighlightedText(txt, item.text, query)
+    row.append(txt)
+    frag.append(row)
+  }
+  box.append(frag)
+}
+
+function formatRawLedgerMeta(data) {
+  if (!data) return '—'
+  const sizeText = formatBytes(data.bytes ?? 0)
+  if (!data.totalLines) return `${data.name || 'ledger.elys'} · 0 行 · ${sizeText}`
+  const parts = [
+    data.name || 'ledger.elys',
+    data.q ? `命中 ${data.matchedLines} / ${data.totalLines} 行` : `${data.totalLines} 行`,
+    sizeText,
+  ]
+  if (data.lines?.length) {
+    parts.push(data.q ? `第 ${data.startLine}–${data.endLine} 条` : `第 ${data.startLine}–${data.endLine} 行`)
+  }
+  if (data.truncated) parts.push('已截断')
+  return parts.join(' · ')
+}
+
+async function fetchRawLedgerPage({ startLine = null, tail = false, q = '', limit = 250, seq = null } = {}) {
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (seq) params.set('seq', String(seq))
+  if (q) params.set('q', q)
+  if (tail || startLine === null) {
+    params.set('tail', '1')
+  } else {
+    params.set('startLine', String(Math.max(1, startLine)))
+  }
+  return apiGet(`/api/ledger/raw?${params.toString()}`)
+}
+
+function rawPageAsText(data) {
+  if (!data?.lines?.length) return ''
+  return data.lines.map((item) => item.text).join('\n')
+}
+
+async function loadRawElys(opts = {}) {
+  const rl = state.rawLedger
+  if (Object.prototype.hasOwnProperty.call(opts, 'q')) rl.q = String(opts.q || '').trim()
+  if (Object.prototype.hasOwnProperty.call(opts, 'tail')) rl.tail = Boolean(opts.tail)
+  if (Object.prototype.hasOwnProperty.call(opts, 'startLine')) rl.startLine = opts.startLine
+
+  const box = $('raw-code-box')
+  const meta = $('raw-ledger-meta')
+  if (!box || !meta) return
+
+  if (!rl.lastData) {
+    box.textContent = ''
+    box.append(el('div', 'empty-note', '载入 .elys 原文中…'))
+  }
+
+  try {
+    const data = await fetchRawLedgerPage({
+      startLine: rl.tail ? null : rl.startLine,
+      tail: rl.tail,
+      q: rl.q,
+      limit: rl.limit,
+    })
+    rl.lastData = data
+    if (!rl.tail) rl.startLine = data.startLine
+    meta.textContent = formatRawLedgerMeta(data)
+    const emptyText = rl.q ? `无匹配「${rl.q}」的原始行。` : '当前账本暂无 .elys 内容。'
+    renderRawCodeLines(box, data.lines, { query: data.q, wrap: rl.wrap, emptyText })
+    $('btn-raw-first').disabled = !data.hasPrev
+    $('btn-raw-prev').disabled = !data.hasPrev
+    $('btn-raw-next').disabled = !data.hasNext
+    $('btn-raw-tail').disabled = !data.hasNext
+    $('btn-raw-wrap').classList.toggle('active', rl.wrap)
+    $('btn-raw-wrap').setAttribute('aria-pressed', String(rl.wrap))
+  } catch (e) {
+    meta.textContent = '加载失败'
+    box.textContent = ''
+    box.append(el('div', 'empty-note', '加载 .elys 原文失败：' + e.message))
+    toast('加载 .elys 原文失败：' + e.message, 'err')
+  }
+}
+
+function openRawLedgerModal() {
+  const modalState = {
+    q: state.rawLedger.q || '',
+    startLine: state.rawLedger.tail ? null : state.rawLedger.startLine,
+    tail: state.rawLedger.tail,
+    limit: state.rawLedger.limit || 250,
+    wrap: state.rawLedger.wrap,
+    data: state.rawLedger.lastData,
+  }
+
+  const dlLink = el('a', 'ghost-btn raw-dl-link', '下载 .elys')
+  dlLink.href = '/api/export?format=elys'
+  dlLink.setAttribute('download', '')
+
+  openModal({
+    title: '真实 .elys 原始账本查看器',
+    sub: formatRawLedgerMeta(modalState.data),
+    wide: true,
+    actions: [makeCopyBtn(() => rawPageAsText(modalState.data)), dlLink],
+    buildBody: (body) => {
+      const toolbar = el('div', 'raw-modal-toolbar')
+      const qInput = el('input', 'text-input')
+      qInput.type = 'search'
+      qInput.placeholder = '筛选关键字…'
+      qInput.value = modalState.q
+
+      const filterBtn = el('button', 'ghost-btn', '筛选')
+      filterBtn.type = 'button'
+      const firstBtn = el('button', 'ghost-btn', '开头')
+      firstBtn.type = 'button'
+      const prevBtn = el('button', 'ghost-btn', '上一页')
+      prevBtn.type = 'button'
+      const nextBtn = el('button', 'ghost-btn', '下一页')
+      nextBtn.type = 'button'
+      const tailBtn = el('button', 'ghost-btn', '末尾')
+      tailBtn.type = 'button'
+      const wrapBtn = el('button', 'ghost-btn' + (modalState.wrap ? ' active' : ''), '自动换行')
+      wrapBtn.type = 'button'
+      wrapBtn.setAttribute('aria-pressed', String(modalState.wrap))
+
+      toolbar.append(qInput, filterBtn, firstBtn, prevBtn, nextBtn, tailBtn, wrapBtn)
+      const codeBox = el('div', 'raw-code-box wide')
+      body.append(toolbar, codeBox)
+
+      const paint = (data) => {
+        modalState.data = data
+        if (!modalState.tail) modalState.startLine = data.startLine
+        $('modal-sub').textContent = formatRawLedgerMeta(data)
+        const emptyText = modalState.q ? `无匹配「${modalState.q}」的原始行。` : '当前账本暂无 .elys 内容。'
+        renderRawCodeLines(codeBox, data.lines, { query: data.q, wrap: modalState.wrap, emptyText })
+        firstBtn.disabled = !data.hasPrev
+        prevBtn.disabled = !data.hasPrev
+        nextBtn.disabled = !data.hasNext
+        tailBtn.disabled = !data.hasNext
+      }
+
+      const fetchAndPaint = async () => {
+        try {
+          const data = await fetchRawLedgerPage({
+            startLine: modalState.tail ? null : modalState.startLine,
+            tail: modalState.tail,
+            q: modalState.q,
+            limit: modalState.limit,
+          })
+          paint(data)
+        } catch (e) {
+          codeBox.textContent = ''
+          codeBox.append(el('div', 'empty-note', '加载失败：' + e.message))
+          toast('加载 .elys 原文失败：' + e.message, 'err')
+        }
+      }
+
+      const runFilter = () => {
+        modalState.q = qInput.value.trim()
+        modalState.tail = true
+        modalState.startLine = null
+        fetchAndPaint()
+      }
+      filterBtn.addEventListener('click', runFilter)
+      qInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); runFilter() } })
+      firstBtn.addEventListener('click', () => { modalState.tail = false; modalState.startLine = 1; fetchAndPaint() })
+      prevBtn.addEventListener('click', () => {
+        const curStart = modalState.data?.startLine || 1
+        modalState.tail = false
+        modalState.startLine = Math.max(1, curStart - modalState.limit)
+        fetchAndPaint()
+      })
+      nextBtn.addEventListener('click', () => {
+        const curEnd = modalState.data?.endLine || 0
+        modalState.tail = false
+        modalState.startLine = curEnd + 1
+        fetchAndPaint()
+      })
+      tailBtn.addEventListener('click', () => { modalState.tail = true; modalState.startLine = null; fetchAndPaint() })
+      wrapBtn.addEventListener('click', () => {
+        modalState.wrap = !modalState.wrap
+        wrapBtn.classList.toggle('active', modalState.wrap)
+        wrapBtn.setAttribute('aria-pressed', String(modalState.wrap))
+        codeBox.classList.toggle('wrap', modalState.wrap)
+      })
+
+      if (modalState.data) paint(modalState.data)
+      fetchAndPaint()
+    },
+  })
+}
+
+function switchLedgerMode(mode) {
+  state.ledgerViewMode = mode === 'structured' ? 'structured' : 'raw'
+  for (const btn of document.querySelectorAll('#ledger-mode-tabs .seg-btn')) {
+    const active = btn.dataset.mode === state.ledgerViewMode
+    btn.classList.toggle('active', active)
+    btn.setAttribute('aria-selected', String(active))
+  }
+  $('ledger-raw-pane')?.classList.toggle('hidden', state.ledgerViewMode !== 'raw')
+  $('ledger-structured-pane')?.classList.toggle('hidden', state.ledgerViewMode !== 'structured')
+  loadLedgerPanel()
+}
+
+async function loadLedgerPanel() {
+  if (state.ledgerViewMode === 'structured') await loadRawRecords()
+  else await loadRawElys()
+}
+
+function openRecordDetailModal(r) {
+  const jsonText = JSON.stringify(r, null, 2)
+  let rawText = ''
+  let viewMode = 'both'
+
+  const copyRawBtn = makeCopyBtn(() => rawText || jsonText)
+  copyRawBtn.textContent = '复制 .elys'
+  const copyJsonBtn = makeCopyBtn(jsonText)
+  copyJsonBtn.textContent = '复制 JSON'
+
+  openModal({
+    title: `ELYS 记录 #${r.seq}`,
+    sub: `cls=${r.cls}${r.id ? ' · id=' + r.id : ''}`,
+    wide: true,
+    actions: [copyRawBtn, copyJsonBtn],
+    buildBody: async (body) => {
+      const seg = el('div', 'segmented-tabs')
+      seg.style.marginBottom = '10px'
+      const modes = [
+        { id: 'both', label: '上下对照' },
+        { id: 'raw', label: '.elys 原始行' },
+        { id: 'json', label: '解析 JSON' },
+      ]
+      const rawBlock = el('div', 'raw-record-block')
+      rawBlock.append(el('div', 'raw-block-label', '真实 .elys 原始行'))
+      const rawBox = el('div', 'raw-code-box compact wrap')
+      rawBox.append(el('div', 'empty-note', '正在读取 .elys 原始行…'))
+      rawBlock.append(rawBox)
+
+      const jsonBlock = el('div', 'raw-record-block')
+      jsonBlock.append(el('div', 'raw-block-label', '解析后 JSON'))
+      jsonBlock.append(el('pre', 'modal-pre', jsonText))
+
+      const syncMode = () => {
+        for (const b of seg.querySelectorAll('.seg-btn')) {
+          b.classList.toggle('active', b.dataset.view === viewMode)
+        }
+        rawBlock.classList.toggle('hidden', viewMode === 'json')
+        jsonBlock.classList.toggle('hidden', viewMode === 'raw')
+      }
+
+      for (const m of modes) {
+        const b = el('button', 'seg-btn' + (m.id === viewMode ? ' active' : ''), m.label)
+        b.type = 'button'
+        b.dataset.view = m.id
+        b.addEventListener('click', () => { viewMode = m.id; syncMode() })
+        seg.append(b)
+      }
+
+      const blocks = el('div', 'raw-record-blocks')
+      blocks.append(rawBlock, jsonBlock)
+      body.append(seg, blocks)
+
+      try {
+        const data = await fetchRawLedgerPage({ seq: r.seq, limit: 5, tail: false, startLine: 1 })
+        rawText = rawPageAsText(data)
+        renderRawCodeLines(rawBox, data.lines, { wrap: true, emptyText: `未在 .elys 文件中找到 seq=${r.seq} 对应的原始行。` })
+      } catch (e) {
+        rawBox.textContent = ''
+        rawBox.append(el('div', 'empty-note', '读取 .elys 原始行失败：' + e.message))
+      }
+    },
+  })
+}
+
 async function loadRawRecords() {
   const box = $('records-list')
   box.textContent = ''
@@ -1751,14 +2208,7 @@ async function loadRawRecords() {
 
       const viewBtn = el('button', 'text-btn', '原文')
       viewBtn.type = 'button'
-      viewBtn.addEventListener('click', () => {
-        openModal({
-          title: `ELYS 记录 #${r.seq}`,
-          sub: `cls=${r.cls}${r.id ? ' · id=' + r.id : ''}`,
-          actions: [makeCopyBtn(JSON.stringify(r, null, 2))],
-          buildBody: (body) => body.append(el('pre', 'modal-pre', JSON.stringify(r, null, 2))),
-        })
-      })
+      viewBtn.addEventListener('click', () => openRecordDetailModal(r))
       head.append(viewBtn)
       row.append(head)
 
@@ -1780,9 +2230,12 @@ function makeCopyBtn(text) {
   const btn = el('button', 'ghost-btn', '复制')
   btn.type = 'button'
   btn.addEventListener('click', async () => {
-    const ok = await copyText(text)
+    const label = btn.dataset.origLabel || btn.textContent
+    btn.dataset.origLabel = label
+    const val = typeof text === 'function' ? text() : text
+    const ok = await copyText(val)
     btn.textContent = ok ? '已复制' : '失败'
-    setTimeout(() => { btn.textContent = '复制' }, 1400)
+    setTimeout(() => { btn.textContent = label }, 1400)
   })
   return btn
 }
@@ -1973,6 +2426,11 @@ async function switchLedger(name) {
   try {
     await apiPost('/api/ledgers/switch', { name })
     state.activeTurnId = null
+    state.rawLedger.q = ''
+    state.rawLedger.startLine = null
+    state.rawLedger.tail = true
+    state.rawLedger.lastData = null
+    if ($('raw-q')) $('raw-q').value = ''
     $('q').value = ''
     $('recall-q').value = ''
     resetSideChat()
@@ -2064,6 +2522,7 @@ async function sendSideChat() {
 
   const flush = () => {
     pending = false
+    const pin = isNearBottom(feed, 64)
     const parsed = splitThinking(answerBuf)
     const thinkingText = [reasoningBuf.trim(), parsed.thinking].filter(Boolean).join('\n\n')
     const hasAnswer = Boolean(parsed.answer.trim())
@@ -2071,7 +2530,7 @@ async function sendSideChat() {
     thinkCtrl.update({ thinkingText, isActive, hasAnswer })
     ansBox.textContent = ''
     if (parsed.answer) ansBox.append(renderMarkdown(parsed.answer))
-    feed.scrollTop = feed.scrollHeight
+    if (pin) feed.scrollTop = feed.scrollHeight
   }
 
   try {
@@ -2164,8 +2623,9 @@ async function sendTurn() {
   const ansBox = el('div', 'msg-assistant streaming')
   liveCard.append(ansBox)
 
+  const scroller = getFeedScroller()
   feed.append(liveCard)
-  scrollChatToBottom(true)
+  scroller.pinAndScroll(true)
 
   say.value = ''
   say.style.height = 'auto'
@@ -2184,7 +2644,6 @@ async function sendTurn() {
 
   const flushAnswer = () => {
     renderPending = false
-    const pin = isNearBottom(feed)
     const parsed = splitThinking(answerBuf)
     const thinkingText = [reasoningBuf.trim(), parsed.thinking].filter(Boolean).join('\n\n')
     const hasAnswer = Boolean(parsed.answer.trim())
@@ -2192,7 +2651,7 @@ async function sendTurn() {
     thinkCtrl.update({ thinkingText, isActive, hasAnswer })
     ansBox.textContent = ''
     if (parsed.answer) ansBox.append(renderMarkdown(parsed.answer))
-    if (pin) scrollChatToBottom(false)
+    scroller.follow(false)
   }
 
   const scheduleRender = () => {
@@ -2231,7 +2690,7 @@ async function sendTurn() {
           toolSum.textContent = `执行工具 · ${names} (${liveCalls.size})`
           stepPill.textContent = `正在执行工具：${rec.tool}…`
           setStatus(`执行工具 ${rec.tool}…`)
-          if (isNearBottom(feed)) scrollChatToBottom(false)
+          scroller.follow(false)
         } else if (evName === 'tool_ret') {
           const entry = liveCalls.get(data.id)
           if (entry) {
@@ -2268,13 +2727,16 @@ async function sendTurn() {
       }
       const tokPart = donePayload.tokens ? ` · ${donePayload.tokens} tok` : ''
       setStatus(`${donePayload.steps} 步 · ${donePayload.stop}${tokPart}`)
-      await refreshAll({ keepScroll: false })
+      const keepPinned = scroller.isPinned()
+      await refreshAll({ keepScroll: !keepPinned })
       if (donePayload.turnId) state.activeTurnId = donePayload.turnId
       renderTurnList()
-      scrollChatToBottom(false)
+      if (keepPinned) scroller.pinAndScroll(false)
     } else {
-      await refreshAll({ keepScroll: false })
+      const keepPinned = scroller.isPinned()
+      await refreshAll({ keepScroll: !keepPinned })
       setStatus('已结束')
+      if (keepPinned) scroller.pinAndScroll(false)
     }
   } catch (e) {
     thinkCtrl.finish()
@@ -2472,7 +2934,48 @@ function bindEvents() {
     } catch (err) { toast('创建分支失败：' + err.message, 'err') }
   })
 
-  // 原始账本筛选
+  // 原始账本模式切换与工具栏
+  for (const btn of document.querySelectorAll('#ledger-mode-tabs .seg-btn')) {
+    btn.addEventListener('click', () => switchLedgerMode(btn.dataset.mode))
+  }
+  $('btn-raw-filter').addEventListener('click', () => {
+    loadRawElys({ q: $('raw-q').value, tail: true, startLine: null })
+  })
+  $('raw-q').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      loadRawElys({ q: $('raw-q').value, tail: true, startLine: null })
+    }
+  })
+  $('btn-raw-first').addEventListener('click', () => {
+    loadRawElys({ tail: false, startLine: 1 })
+  })
+  $('btn-raw-prev').addEventListener('click', () => {
+    const curStart = state.rawLedger.lastData?.startLine || 1
+    loadRawElys({ tail: false, startLine: Math.max(1, curStart - state.rawLedger.limit) })
+  })
+  $('btn-raw-next').addEventListener('click', () => {
+    const curEnd = state.rawLedger.lastData?.endLine || 0
+    loadRawElys({ tail: false, startLine: curEnd + 1 })
+  })
+  $('btn-raw-tail').addEventListener('click', () => {
+    loadRawElys({ tail: true, startLine: null })
+  })
+  $('btn-raw-wrap').addEventListener('click', () => {
+    state.rawLedger.wrap = !state.rawLedger.wrap
+    $('raw-code-box')?.classList.toggle('wrap', state.rawLedger.wrap)
+    $('btn-raw-wrap').classList.toggle('active', state.rawLedger.wrap)
+    $('btn-raw-wrap').setAttribute('aria-pressed', String(state.rawLedger.wrap))
+  })
+  $('btn-raw-wide').addEventListener('click', openRawLedgerModal)
+  $('btn-raw-copy').addEventListener('click', async () => {
+    const text = rawPageAsText(state.rawLedger.lastData)
+    if (!text) return toast('当前页暂无内容可复制', 'warn', 1800)
+    const ok = await copyText(text)
+    toast(ok ? '已复制当前页 .elys 原文' : '复制失败', ok ? 'ok' : 'err', 1800)
+  })
+
+  // 结构化记录筛选
   $('btn-rec-load').addEventListener('click', loadRawRecords)
   $('rec-cls').addEventListener('change', loadRawRecords)
   $('rec-since').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadRawRecords() })

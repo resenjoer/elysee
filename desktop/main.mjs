@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, screen, shell, Tray } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, screen, shell, Tray } from 'electron'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -221,7 +221,25 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     logLine(`app ready, packaged=${app.isPackaged}, userData=${app.getPath('userData')}`)
-    Menu.setApplicationMenu(null)
+    // 注册标准编辑菜单以保障 Ctrl+C/V/X/A/Z/Y 快捷键在无边框窗口下始终生效，同时在 Windows 隐藏菜单栏
+    const editMenu = Menu.buildFromTemplate([
+      {
+        label: '编辑',
+        submenu: [
+          { label: '撤销', role: 'undo' },
+          { label: '重做', role: 'redo' },
+          { type: 'separator' },
+          { label: '剪切', role: 'cut' },
+          { label: '复制', role: 'copy' },
+          { label: '粘贴', role: 'paste' },
+          { label: '粘贴为纯文本', role: 'pasteAndMatchStyle' },
+          { label: '删除', role: 'delete' },
+          { type: 'separator' },
+          { label: '全选', role: 'selectAll' },
+        ],
+      },
+    ])
+    Menu.setApplicationMenu(editMenu)
 
     const coreDir = app.isPackaged
       ? path.join(process.resourcesPath, 'elys-core')
@@ -270,6 +288,7 @@ if (!gotLock) {
         height: 40,
       },
       backgroundColor: '#101114',
+      autoHideMenuBar: true,
       show: false,
       icon: windowIcon.isEmpty() ? undefined : windowIcon,
       webPreferences: {
@@ -280,6 +299,49 @@ if (!gotLock) {
       },
     })
     mainWindow = win
+    if (process.platform !== 'darwin') {
+      win.setMenuBarVisibility(false)
+    }
+
+    // 放行本地网关页面的剪贴板权限，确保复制按钮与粘贴始终可用
+    win.webContents.session.setPermissionRequestHandler((_wc, permission, callback, details) => {
+      const origin = details?.requestingUrl || ''
+      if (
+        origin.startsWith(baseUrl) &&
+        (permission === 'clipboard-read' || permission === 'clipboard-sanitized-write')
+      ) {
+        callback(true)
+        return
+      }
+      callback(false)
+    })
+
+    // 原生右键上下文菜单（支持输入框粘贴/剪切/撤销，以及对话/思考链/账本选区复制与全选）
+    win.webContents.on('context-menu', (_event, params) => {
+      const template = []
+      if (params.isEditable) {
+        template.push(
+          { label: '撤销', role: 'undo', enabled: Boolean(params.editFlags?.canUndo) },
+          { label: '重做', role: 'redo', enabled: Boolean(params.editFlags?.canRedo) },
+          { type: 'separator' },
+          { label: '剪切', role: 'cut', enabled: Boolean(params.editFlags?.canCut) },
+          { label: '复制', role: 'copy', enabled: Boolean(params.editFlags?.canCopy) },
+          { label: '粘贴', role: 'paste', enabled: Boolean(params.editFlags?.canPaste) },
+          { label: '粘贴为纯文本', role: 'pasteAndMatchStyle', enabled: Boolean(params.editFlags?.canPaste) },
+          { label: '删除', role: 'delete', enabled: Boolean(params.editFlags?.canDelete) },
+          { type: 'separator' },
+          { label: '全选', role: 'selectAll', enabled: Boolean(params.editFlags?.canSelectAll) },
+        )
+      } else {
+        if (params.selectionText && params.selectionText.length > 0) {
+          template.push({ label: '复制', role: 'copy' })
+        }
+        template.push({ label: '全选', role: 'selectAll' })
+      }
+      if (template.length > 0) {
+        Menu.buildFromTemplate(template).popup({ window: win })
+      }
+    })
 
     let lastNormalBounds = {
       x: winState.x,
@@ -485,6 +547,21 @@ if (!gotLock) {
       return shell.openPath(p)
     })
     ipcMain.handle('app:version', () => app.getVersion())
+    ipcMain.handle('clipboard:writeText', (_e, text) => {
+      try {
+        clipboard.writeText(String(text ?? ''))
+        return true
+      } catch {
+        return false
+      }
+    })
+    ipcMain.handle('clipboard:readText', () => {
+      try {
+        return clipboard.readText()
+      } catch {
+        return ''
+      }
+    })
 
     // 自动化验机诊断模式
     const smokeMs = isSmokeMode ? Number(smokeRawGlobal.trim()) : 0
