@@ -1,93 +1,145 @@
-# Elysee
+<p align="center">
+  <img src="./ui/elysee-wordmark.png" alt="Elysee" width="300" />
+</p>
 
-以账本为中心的 agent harness。所有状态落在只追加的账本里，上下文是账本上的一个窗口，模型只负责判断。
+<p align="center">
+  <strong>A local-first AI agent workspace &amp; desktop app backed by a plain-text, append-only ledger — no forced context compression, zero runtime dependencies, and a built-in MCP memory server.</strong>
+</p>
 
-- **ELYS** — 账本语言（记录格式 / 校验 / 指针）
-- **Elysee** — 这个 harness（循环 / 视窗 / 召回 / 巩固 / 工具 / 提示词）
-- **Elysia** — 计划中训练的模型（尚不存在）
-
-命名细节见 `NAMING.md`。
+<p align="center">
+  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
 ---
 
-## 快速开始
+## What is Elysee?
+
+Most AI chat apps and coding agents keep your conversation in a growing message array until the context window fills up, then quietly compress or drop earlier turns. **Elysee** takes a different approach: every message, tool call, rule, note, and artifact is appended to a single plain-text `.elys` ledger file on your disk. Each turn builds a fresh token-budgeted context window from that ledger on the fly, so nothing is silently summarized away and nothing locks you to one model provider.
+
+You can use Elysee in three ways:
+
+1. **Desktop App / Web Workbench** — Run a local dark-themed UI (in your browser or as a standalone Electron app) to chat, run local tools, review diffs, branch conversations, and inspect the live ledger.
+2. **Zero-Dependency CLI** — Create, query, log, recall, validate, and archive `.elys` ledgers straight from the terminal.
+3. **Shared MCP Memory Server** — Plug `mcp/elys-mcp.mjs` into Claude Desktop, Claude Code, Antigravity, or any stdio MCP client to share persistent cross-session memory and hybrid local RAG across tools.
+
+---
+
+## Key Features
+
+- **Append-Only Memory, Never Compressed**
+  Every turn lives permanently in a human-readable `.elys` file with crash-safe recovery and an anchor index. Instead of shrinking old messages into lossy summaries, Elysee recalls relevant entities, relations, recent notes, and text hits into a fixed token budget each turn.
+- **Any OpenAI-Compatible Model**
+  Built-in presets for **DeepSeek**, **DeepSeek R1**, **OpenAI**, **OpenRouter**, and local **Ollama**, plus custom `baseUrl` / `model` / `apiKey` settings and a one-click connection & model-list tester. API keys stay in a separate local `config.json`, never inside your ledger.
+- **Streaming Reasoning, Branching & Side Threads**
+  Streams live thinking blocks (`reasoning_content` / `<think>` tags) with a timer, supports editing/retrying/auditing any turn, forks alternate branches from any `seq`, and includes a floating side-thread panel (`Ctrl+;`) for quick detours without cluttering your main thread.
+- **Local Tools, Approval Gates & Sandboxes**
+  Includes `list_files`, `read_file`, `write_file`, `exec`, `read_artifact`, and `read_ledger`. Pick from three approval modes (`ask_exec`, `ask_destructive`, `auto`) and fail-closed sandboxes (`workspace`, `docker`, `bwrap`, `seatbelt`, or `none`). Dangerous commands and direct shell writes to `.elys` ledgers are blocked, and API-key env vars are stripped from child processes.
+- **7-Tab Inspector Workbench**
+  The right drawer (`Ctrl+Shift+B`) gives you workspace file browsing, live `git diff` viewer, pinned rules, weighted user profiles, memory consolidation & orphan repair, branch management, and a raw `.elys` ledger viewer — plus one-click diagnostics, ledger backups, and `.elys` / `.jsonl` / fine-tuning export.
+- **Built-In MCP Memory & Local Hybrid RAG**
+  `mcp/elys-mcp.mjs` exposes `elys_memory` over stdio JSON-RPC 2.0 using Node's built-in `node:sqlite` (FTS5 BM25 + optional local Ollama/OpenAI vector embeddings with automatic BM25 fallback). Supports namespaced streaming memory (`read_state`, `append`, `commit_state`, `rollback`, `slice`), past-session search, and incremental local folder RAG (`corpus_list`, `corpus_sync`, `corpus_slice`).
+- **Zero Runtime Dependencies & No Content Wall**
+  The core engine, CLI, Web/SSE server, and MCP server use only the Node.js (≥ 22) standard library — `dependencies: {}`. Electron is only installed if you build the desktop app. Elysee adds no extra prompt or output censorship layer on top of your chosen model, while keeping operational safety controls (destructive-action approval and workspace sandboxing) enforced. See [PRINCIPLES.md](./PRINCIPLES.md).
+
+---
+
+## Quick Start
+
+**Requirements:** Node.js ≥ 22 (tested on Windows and Linux/WSL).
 
 ```bash
-cd exo/elys
-node elys.mjs new demo.elys          # 建账本
-node elys.mjs rule add r1 "先给结论" --file demo.elys
-node web.mjs demo.elys 4317          # 起界面 → http://127.0.0.1:4317/
-npm test                             # 全部测试
+git clone https://github.com/resenjoer/elysee.git
+cd elysee
 ```
 
-零第三方依赖，Node ≥ 22。Windows 与 Linux（WSL 已验证）都能跑。
+### 1. Run the Web UI (Zero `npm install`)
 
----
+```bash
+# Create a new ledger automatically and start at http://127.0.0.1:4317/
+node web.mjs main.elys 4317 --auto-create
 
-## 它解决什么
-
-| 常见问题 | 这里的做法 |
-|---|---|
-| 上下文越用越贵 | 视窗按 token 预算裁剪，成本有界 |
-| 长会话要压缩、压缩必丢信息 | **不压缩**：原记录永远在账本里，窗口滑走不等于删除 |
-| 换会话就失忆 | 账本跨会话，巩固把情景压成语义节点 |
-| 说不清"为什么这么答" | 每条结论可追到 `seq`，工件可回查 |
-| 换模型要重写 | 适配器两层：`adapter.mjs` + 两个环境变量 |
-| 被某家断供 | 无供应商锁定 |
-
----
-
-## 结构
-
-```
-账本（Elysee 用 ELYS 记）
-  ├─ msg / note        对话与结论
-  ├─ call / ret        工具调用与结果（大结果外置为 body + 指针）
-  ├─ ent / rel         实体与关系
-  ├─ ev                证据（网络/鉴权/限额/人批）
-  ├─ rule / prof       人写层（规则、用户画像）
-  └─ art / body        工件
-
-内核（约 1500 行）
-  store   只追加 + 断流恢复 + 段索引
-  loop    回合 / 步数 / 预算 / 闸门 / 熔断 / 附言
-  viewport 账本 → 上下文（token 预算 + pin + 因果闭包）
-  validate 引用方向 / 枚举 / 必填
-
-外部（可换）
-  recall / expand  四线召回（实体 / 关系 / 时间 / 文本）+ 联想词 RRF + 指针
-  embed / vecindex / hybrid  可选向量混合召回（默认关闭，可重建派生索引）
-  consolidate 情景 → 语义（规则 / 本地模型 / API 三档）
-  eval / rubric / judge / stats  真实任务评测 + 成对裁判 + 可观测性
-  prompt   七节提示词；reminders 事件附言
-  sandbox  多后端（none / workspace / docker / bwrap / seatbelt）
-  port / extensions  可关闭的扩展接缝
+# Or preview with the bundled sample ledger
+node web.mjs fixtures/demo.elys 4317
 ```
 
+Open `http://127.0.0.1:4317/`, click the model pill in the top bar (or press `Ctrl+,`), pick a provider preset or enter your API key, and start chatting.
+
+### 2. Run or Package the Desktop App (Electron)
+
+Only this step needs `npm install`:
+
+```bash
+cd desktop
+npm install
+npm start                 # Launch the Electron desktop app
+
+# Optional Windows builds → desktop/dist/
+npm run pack:portable     # Portable .exe
+npm run pack:nsis         # Windows NSIS installer
+```
+
+### 3. Use the CLI
+
+```bash
+node elys.mjs new main.elys
+node elys.mjs rule add r1 "Keep answers concise" --file main.elys
+node elys.mjs log "Initialized project" --file main.elys
+node elys.mjs tail 20 --file main.elys
+```
+
+### 4. Connect the MCP Memory Server
+
+Add `elysee-memory` to your MCP client config (Claude Desktop, Claude Code `.mcp.json`, Antigravity `mcp_config.json`, etc.):
+
+```json
+{
+  "mcpServers": {
+    "elysee-memory": {
+      "command": "node",
+      "args": ["/absolute/path/to/elysee/mcp/elys-mcp.mjs"],
+      "env": {
+        "ELYS_MCP_DIR": "/absolute/path/to/elysee/mcp/ledgers"
+      }
+    }
+  }
+}
+```
+
+Optional environment variables:
+- `ELYS_CORPUS_CONFIG` — path to a JSON file listing local folders/files to index for `corpus_*` RAG.
+- `ELYS_EMBED_MODE` (`ollama` | `openai` | `off`), `ELYS_EMBED_URL`, `ELYS_EMBED_MODEL` — configure vector embeddings (defaults to local Ollama `quentinz/bge-small-zh-v1.5`; falls back to pure FTS5 BM25 automatically if Ollama is not running).
+
+### 5. Run Tests
+
+```bash
+npm test
+```
+
 ---
 
-## 实测数字
+## Project Layout
 
-| 指标 | 值 |
-|---|---|
-| 上下文 / 轮 | 439 tokens（对照：累积式 5000，9%） |
-| 语义召回 | 同批任务 1/4 → **4/4** |
-| 写入吞吐 | 6–11 万条/秒 |
-| 二进制镜像 | 文本体积 74%，带 CRC |
-| 测试 | 986 项（Windows 实测 38 组全过；另有 `mcp/` 5 组离线套件全过；Linux 需随新模块复跑） |
-| 依赖 | **0**（桌面壳仅开发态含 Electron 打包工具） |
-| 正式版 | **v1.0.0**（自指账本防膨胀 + `read_ledger`、流式重试与中文错诊、运维诊断/一键备份、Electron 优雅退出 + NSIS 安装包） |
+```text
+elysee/
+├── elys.mjs          # CLI entry point
+├── web.mjs           # Zero-dependency HTTP + SSE backend & tool runner
+├── store.mjs         # Append-only .elys storage, crash recovery & index
+├── loop.mjs          # Turn loop, budgets, approval gates & circuit breakers
+├── viewport.mjs      # Token-budgeted ledger-to-context projection
+├── recall.mjs        # Entity / relation / recency / text recall
+├── sandbox.mjs       # Fail-closed workspace / docker / bwrap / seatbelt isolation
+├── ui/               # Dark-theme Web UI, raw ledger viewer & starlight splash
+├── desktop/          # Electron wrapper, tray controls & Windows pack scripts
+├── mcp/              # Standalone stdio MCP server & SQLite FTS5 + vector RAG
+└── fixtures/         # Sample ledger (demo.elys)
+```
+
+Further reading (currently in Chinese): [PRINCIPLES.md](./PRINCIPLES.md) · [ROADMAP.md](./ROADMAP.md) · [NAMING.md](./NAMING.md) · [MIGRATION.md](./MIGRATION.md)
 
 ---
 
-## 原则
+## License
 
-见 `PRINCIPLES.md`（最高优先级）。要点：内核极简、外部极繁、垫片零成本、**内容层无墙**。
+**Non-Commercial, Mod-Friendly License** — see [LICENSE](./LICENSE).
 
-## 文档
-
-`ROADMAP.md` 路线图（唯一依据） · `PRINCIPLES.md` 原则 · `NAMING.md` 命名 · `DEBT.md` 债务账本 · `MIGRATION.md` 可迁移约定 · `COMMS.md` 沟通约定 · `CACHE.md` 缓存实测 · `FEASIBILITY.md` 查表式可行性测算 · `STATUS.md` / `PLAN.md`（历史快照）
-
-## 许可
-
-**禁止商业用途，允许自由学习与魔改**（详见 [LICENSE](./LICENSE)）。个人使用、二次开发、换皮与非商业分享均可自由进行（保留署名与本声明即可）；任何商业用途需事先获得作者书面授权。
+You are free to use, study, modify, reskin, and share Elysee for personal or non-commercial purposes (keeping attribution and the license notice). Any commercial use requires prior written permission from the author.
